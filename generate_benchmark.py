@@ -3,7 +3,7 @@ Benchmark Dataset Generator
 ----------------------------
 Pulls chunks from your ChromaDB vector store (via your existing
 get_all_chunks()), filters out thin/low-content chunks, and uses your
-VERIFIER_LLM_MODEL (llama-3.3-70b-versatile) to generate one question +
+VERIFIER_LLM_MODEL (see config.py) to generate one question +
 expected answer per chunk. Output is a JSON file you spot-check before
 feeding into the eval pipeline.
 
