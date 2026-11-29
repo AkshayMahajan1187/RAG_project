@@ -12,9 +12,13 @@ CHROMA_DIR = DATA_DIR / "chroma_db"
 
 # === LLM ===
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-LLM_MODEL = "llama-3.1-8b-instant"
+# Groq retired llama-3.1-8b-instant and llama-3.3-70b-versatile for free and
+# developer tiers on 2026-08-16; these are Groq's recommended replacements.
+# Both can be overridden via environment variables / Streamlit secrets
+# (LLM_MODEL, VERIFIER_LLM_MODEL), so the next retirement needs no code change.
+LLM_MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-20b")
 LLM_TEMPERATURE = 0.2
-VERIFIER_LLM_MODEL = "llama-3.3-70b-versatile"
+VERIFIER_LLM_MODEL = os.getenv("VERIFIER_LLM_MODEL", "openai/gpt-oss-120b")
 
 # === Embeddings ===
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"

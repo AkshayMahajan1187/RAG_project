@@ -57,8 +57,8 @@ flowchart TD
 
 | Component | Technology |
 |---|---|
-| LLM (generation) | Groq — `llama-3.1-8b-instant` |
-| LLM (judge/verifier) | Groq — `llama-3.3-70b-versatile` |
+| LLM (generation) | Groq — `openai/gpt-oss-20b` (override with `LLM_MODEL`) |
+| LLM (judge/verifier) | Groq — `openai/gpt-oss-120b` (override with `VERIFIER_LLM_MODEL`) |
 | Embeddings | `sentence-transformers/all-MiniLM-L6-v2` |
 | Vector store | ChromaDB |
 | Keyword search | BM25 (`rank_bm25`) |
