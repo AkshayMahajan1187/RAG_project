@@ -97,13 +97,24 @@ On the full 56-question benchmark (run for Hybrid + Reranker only) it scores MRR
 
 **Takeaway:** Hybrid+Reranker gives the best retrieval: the highest MRR and the highest recall at every cutoff (90% chance the correct source is in the top 3, vs 67–77% for the simpler methods). Answer accuracy is 97–100% for every variant, so on this benchmark it doesn't separate them; the questions are LLM-generated from the same documents and graded by an 8B judge, and a harder benchmark would be needed to measure answer-quality differences. Faithfulness is similar across variants (~90–93%), except BM25-only at 100% despite the weakest retrieval — a useful illustration that "faithful to retrieved context" and "retrieved the right context" are different things worth measuring separately. Hybrid+Reranker is the pipeline used in production.
 
-> Note: the benchmark predates the evidence-confidence fix (confidence is now based on the cross-encoder score alone), which affects when the pipeline reformulates queries. Re-running `python tests/run_pipeline_eval.py` on all 56 questions for all variants is the next step.
+> Note: these numbers were measured with the earlier Llama models (Groq retired them in 2026) and before the evidence-confidence fix. Re-running all 56 questions for all variants with the current models is the next step.
+
+**Re-running the benchmark.** The runner is resumable, because a full run (56 questions × 4 variants × 3 LLM calls) doesn't fit in one day of Groq's free tier:
+```bash
+# once: load the 6 benchmark PDFs for the local "default" user
+python ingest_documents.py data/uploaded_docs/test.pdf data/uploaded_docs/test2.pdf data/uploaded_docs/NLP_Notes.pdf data/uploaded_docs/unit4.pdf data/uploaded_docs/cn_notes.pdf data/uploaded_docs/nlp_assignment3.pdf
+
+python tests/run_pipeline_eval.py --limit 3     # optional smoke test (~9 LLM calls)
+python tests/run_pipeline_eval.py               # run again each day until all variants are complete
+python tests/compare_matched.py                 # like-for-like table
+```
+Results are saved after every question. When the daily token limit is hit the run stops, and the same command continues from where it stopped once the limit resets. Short per-minute limits are waited out automatically. Questions where an LLM call failed are recorded as failures and retried, instead of being scored as wrong answers. Saved progress is reused only if it was produced with the same models; use `--variant <name>` to run one variant and `--fresh` to start a variant over.
 
 ---
 
 ## Engineering Notes
 
-- **Groq free-tier daily token limit (100k tokens/day on the 70b judge model):** running the full evaluation (56 questions × 4 pipeline variants × 2 LLM-judge calls each) exceeded the daily quota partway through the first full run, breaking faithfulness results for the last-tested variant. Diagnosed from the actual API error rather than guessing, then fixed two ways: moved the simpler accuracy-grading task to a smaller model to reduce load on the daily-limited model, and added the ability to re-run a single pipeline variant in isolation — so the affected variant was re-measured the next day without repeating the full comparison.
+- **Groq free-tier daily token limit (100k tokens/day on the 70b judge model):** running the full evaluation (56 questions × 4 pipeline variants × 2 LLM-judge calls each) exceeded the daily quota partway through the first full run, breaking faithfulness results for the last-tested variant. Diagnosed from the actual API error rather than guessing, then fixed two ways: moved the simpler accuracy-grading task to a smaller model to reduce load on the daily-limited model, and added the ability to re-run a single pipeline variant in isolation — so the affected variant was re-measured the next day without repeating the full comparison. Later, the runner was made fully resumable (saved after every question, stops cleanly on the daily limit), and it now detects LLM errors that the pipeline returns as text, which had previously been scored as wrong or ungrounded answers.
 - **Corrupted / image-only PDFs:** discovered that PDF corruption can be introduced by opening binary files directly in a text-oriented editor; also found that some "text-looking" PDFs are actually rendered as flattened images with no extractable text layer at all (confirmed via character-count checks, not assumption).
 - **PPT-derived PDF noise:** slide-converted PDFs introduced stray control characters and thin/low-content pages (title slides, link-only slides); handled with a general control-character stripping function and a minimum-word-count filter, rather than patching each symptom individually.
 

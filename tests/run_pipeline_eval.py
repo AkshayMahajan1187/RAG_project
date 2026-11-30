@@ -4,21 +4,46 @@ Run the benchmark dataset through 4 retrieval pipeline variants
 comparison table with: Answer Accuracy, Faithfulness, Context Precision
 (MRR), Retrieval Recall@1/3/5, Latency.
 
-Usage:
-    python run_pipeline_eval.py
-    python run_pipeline_eval.py --limit 15   # quick test on first 15 questions
+Usage (from the repo root):
+    python tests/run_pipeline_eval.py                          # all 4 variants
+    python tests/run_pipeline_eval.py --variant Hybrid+Reranker
+    python tests/run_pipeline_eval.py --limit 3                # quick smoke test
+    python tests/run_pipeline_eval.py --variant Hybrid --fresh # discard saved progress
 
-Takes a while (4 variants x N questions x several API calls each) — free-tier
-rate limits mean expect roughly 1-2 minutes per 10 questions per variant.
+Resumable — built for the Groq free tier:
+- Results are saved to tests/eval_comparison_results.json after EVERY question.
+- Re-running the same command skips questions that already finished and
+  retries ones that failed, so a run cut off by the daily token limit
+  continues where it stopped the next day.
+- Saved progress is only reused if it was produced with the same models
+  (LLM_MODEL / VERIFIER_LLM_MODEL); otherwise that variant starts fresh.
+- A short rate-limit wait ("try again in 20s") is slept through; a long one
+  (the daily limit) stops the run with progress saved.
+- The answer generator, the hallucination checker and the accuracy judge all
+  swallow LLM errors and return an error string instead of raising. Those
+  strings are detected here, so an API failure is recorded as a failed
+  question (retried later) instead of being scored as a wrong answer or an
+  ungrounded one.
+
+Takes a while: each question makes 3 LLM calls (answer, faithfulness check,
+accuracy judge), with a short pause between questions.
 """
 
-import json
-import time
 import argparse
+import json
+import os
+import re
+import sys
+import time
 from pathlib import Path
-from typing import List, Dict
+from typing import Callable, Dict, List, Optional, Tuple
 
-from config import TOP_K_RETRIEVAL, TOP_K_RERANK
+# Make `config` / `core` importable when run as `python tests/run_pipeline_eval.py`.
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from config import TOP_K_RETRIEVAL, TOP_K_RERANK, LLM_MODEL, VERIFIER_LLM_MODEL
 from core.retrieval.vector_store import get_vector_store
 from core.retrieval.hybrid_search import (
     semantic_search, bm25_search, hybrid_search,
@@ -34,6 +59,17 @@ from eval_metrics import (
 
 
 EVAL_USER_ID = "default"
+RESULTS_PATH = ROOT / "tests" / "eval_comparison_results.json"
+DATASET_PATH = ROOT / "tests" / "benchmark_dataset.json"
+
+PAUSE_BETWEEN_QUESTIONS = 2.5   # seconds; gentle on per-minute limits
+MAX_RATE_LIMIT_WAIT = 90        # sleep through waits up to this long, stop beyond it
+MAX_SHORT_WAIT_RETRIES = 3
+
+# Error prefixes returned (not raised) by the production code on LLM failure.
+GENERATION_ERROR_PREFIX = "Failed to generate answer:"
+HALLUCINATION_ERROR_PREFIX = "Could not run hallucination check:"
+JUDGE_ERROR_PREFIX = "error:"
 
 
 def vector_only_pipeline(vector_store, query):
@@ -61,64 +97,181 @@ PIPELINES = {
 }
 
 
-def run_variant(variant_name: str, pipeline_fn, vector_store, benchmark: List[Dict]) -> List[Dict]:
+# ---------------------------------------------------------------------
+# Rate-limit handling
+# ---------------------------------------------------------------------
+
+class RateLimitStop(Exception):
+    """A rate limit that won't clear soon (e.g. the daily token limit)."""
+
+
+_RETRY_AFTER = re.compile(
+    r"try again in\s*(?:(?P<h>\d+)h)?\s*(?:(?P<m>\d+)m(?!s))?\s*(?:(?P<s>[\d.]+)s)?\s*(?:(?P<ms>[\d.]+)ms)?",
+    re.IGNORECASE,
+)
+
+
+def is_rate_limit_error(message: str) -> bool:
+    text = message.lower()
+    return "rate_limit" in text or "rate limit" in text or "error code: 429" in text
+
+
+def retry_after_seconds(message: str) -> Optional[float]:
+    """Parse Groq's 'Please try again in 1m30.5s' hint. None if absent."""
+    match = _RETRY_AFTER.search(message)
+    if not match or not any(match.groupdict().values()):
+        return None
+    parts = {k: float(v) if v else 0.0 for k, v in match.groupdict().items()}
+    return parts["h"] * 3600 + parts["m"] * 60 + parts["s"] + parts["ms"] / 1000
+
+
+def classify_error(message: str) -> Tuple[str, Optional[float]]:
+    """Returns ("wait", seconds), ("stop", None) or ("other", None)."""
+    if not is_rate_limit_error(message):
+        return "other", None
+    wait = retry_after_seconds(message)
+    if wait is not None and wait <= MAX_RATE_LIMIT_WAIT:
+        return "wait", wait
+    return "stop", None
+
+
+# ---------------------------------------------------------------------
+# Evaluating one question
+# ---------------------------------------------------------------------
+
+def evaluate_question(item: Dict, pipeline_fn: Callable, vector_store) -> Dict:
+    """Runs one benchmark question. Raises RuntimeError on any LLM failure."""
+    question = item["question"]
+    expected_chunk_id = item["expected_chunk_id"]
+
+    start = time.time()
+    retrieved_chunks = pipeline_fn(vector_store, question)
+    generated_answer = generate_answer(question, retrieved_chunks)["answer"]
+    if generated_answer.startswith(GENERATION_ERROR_PREFIX):
+        raise RuntimeError(generated_answer)
+    latency = round(time.time() - start, 3)
+
+    halluc = check_hallucination(generated_answer, retrieved_chunks)
+    if str(halluc.get("reason", "")).startswith(HALLUCINATION_ERROR_PREFIX):
+        raise RuntimeError(halluc["reason"])
+
+    verdict = judge_answer_accuracy(question, item["expected_answer"], generated_answer)
+    if verdict.startswith(JUDGE_ERROR_PREFIX):
+        raise RuntimeError(f"Accuracy judge failed: {verdict[len(JUDGE_ERROR_PREFIX):].strip()}")
+
+    return {
+        "id": item["id"],
+        "question": question,
+        "expected_answer": item["expected_answer"],
+        "generated_answer": generated_answer,
+        "expected_chunk_id": expected_chunk_id,
+        "retrieved_chunk_ids": [get_chunk_id(c) for c in retrieved_chunks],
+        "mrr": reciprocal_rank(retrieved_chunks, expected_chunk_id),
+        "recall@1": recall_at_k(retrieved_chunks, expected_chunk_id, 1),
+        "recall@3": recall_at_k(retrieved_chunks, expected_chunk_id, 3),
+        "recall@5": recall_at_k(retrieved_chunks, expected_chunk_id, 5),
+        "faithfulness_grounded": halluc.get("grounded"),
+        "faithfulness_coverage": halluc.get("coverage"),
+        "faithfulness_reason": halluc.get("reason"),
+        "accuracy_verdict": verdict,
+        "accuracy_score": accuracy_score(verdict),
+        "latency_seconds": latency,
+    }
+
+
+def evaluate_with_retry(item: Dict, pipeline_fn: Callable, vector_store) -> Dict:
+    """Sleeps through short rate-limit waits, raises RateLimitStop on long ones,
+    and records any other failure as an error row (retried on the next run)."""
+    for attempt in range(MAX_SHORT_WAIT_RETRIES + 1):
+        try:
+            return evaluate_question(item, pipeline_fn, vector_store)
+        except Exception as e:
+            message = str(e)
+            kind, wait = classify_error(message)
+            if kind == "stop":
+                raise RateLimitStop(message) from e
+            if kind == "wait" and attempt < MAX_SHORT_WAIT_RETRIES:
+                print(f"      rate limited, waiting {wait:.0f}s then retrying...")
+                time.sleep(wait + 1)
+                continue
+            print(f"      failed: {message[:150]}")
+            return {"id": item["id"], "question": item["question"], "error": message}
+
+
+# ---------------------------------------------------------------------
+# Results file (saved after every question)
+# ---------------------------------------------------------------------
+
+def current_run_info() -> Dict:
+    return {"llm_model": LLM_MODEL, "verifier_model": VERIFIER_LLM_MODEL}
+
+
+def load_results(path: Path) -> Dict:
+    if path.exists():
+        data = json.loads(path.read_text(encoding="utf-8"))
+    else:
+        data = {}
+    data.setdefault("detailed_results", {})
+    data.setdefault("summary", [])
+    data.setdefault("run_info", {})
+    return data
+
+
+def saved_progress(data: Dict, variant: str, run_info: Dict, fresh: bool) -> Dict[str, Dict]:
+    """Finished rows for this variant, keyed by question id — only if they were
+    produced with the same models. Error rows are dropped so they get retried."""
+    if fresh or data["run_info"].get(variant) != run_info:
+        return {}
+    return {r["id"]: r for r in data["detailed_results"].get(variant, []) if "error" not in r}
+
+
+def save_variant(path: Path, data: Dict, variant: str, rows: List[Dict], run_info: Dict) -> None:
+    data["detailed_results"][variant] = rows
+    data["run_info"][variant] = run_info
+    data["summary"] = [s for s in data["summary"] if s.get("variant") != variant] + [summarize(variant, rows)]
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+    os.replace(tmp, path)  # atomic: a crash mid-write can't corrupt the results file
+
+
+def run_variant(variant_name: str, pipeline_fn: Callable, vector_store, benchmark: List[Dict],
+                data: Dict, path: Path, fresh: bool = False) -> List[Dict]:
+    run_info = current_run_info()
+    done = saved_progress(data, variant_name, run_info, fresh)
+    remaining = [item for item in benchmark if item["id"] not in done]
+
     print(f"\n{'='*60}\nRunning variant: {variant_name}\n{'='*60}")
-    results = []
+    if done:
+        print(f"  Resuming: {len(done)} already done, {len(remaining)} to go")
+
+    rows_by_id = dict(done)
+
+    def ordered_rows():
+        # keep benchmark order; also keep finished rows outside this run's --limit
+        in_benchmark = [rows_by_id[item["id"]] for item in benchmark if item["id"] in rows_by_id]
+        benchmark_ids = {item["id"] for item in benchmark}
+        extra = [r for qid, r in rows_by_id.items() if qid not in benchmark_ids]
+        return in_benchmark + extra
 
     for i, item in enumerate(benchmark, 1):
-        question = item["question"]
-        expected_answer = item["expected_answer"]
-        expected_chunk_id = item["expected_chunk_id"]
-
-        print(f"  [{i}/{len(benchmark)}] {question[:60]}...")
-
-        start = time.time()
-        try:
-            retrieved_chunks = pipeline_fn(vector_store, question)
-            gen_result = generate_answer(question, retrieved_chunks)
-            generated_answer = gen_result["answer"]
-        except Exception as e:
-            results.append({
-                "id": item["id"], "question": question, "error": str(e)
-            })
+        if item["id"] in done:
             continue
-        latency = round(time.time() - start, 3)
+        print(f"  [{i}/{len(benchmark)}] {item['question'][:60]}...")
+        try:
+            row = evaluate_with_retry(item, pipeline_fn, vector_store)
+        except RateLimitStop:
+            save_variant(path, data, variant_name, ordered_rows(), run_info)
+            raise
+        rows_by_id[item["id"]] = row
+        save_variant(path, data, variant_name, ordered_rows(), run_info)
+        time.sleep(PAUSE_BETWEEN_QUESTIONS)
 
-        # retrieval metrics
-        mrr = reciprocal_rank(retrieved_chunks, expected_chunk_id)
-        recall_1 = recall_at_k(retrieved_chunks, expected_chunk_id, 1)
-        recall_3 = recall_at_k(retrieved_chunks, expected_chunk_id, 3)
-        recall_5 = recall_at_k(retrieved_chunks, expected_chunk_id, 5)
+    return ordered_rows()
 
-        # faithfulness (reuses your existing hallucination checker)
-        halluc = check_hallucination(generated_answer, retrieved_chunks)
 
-        # answer accuracy (LLM judge)
-        verdict = judge_answer_accuracy(question, expected_answer, generated_answer)
-
-        results.append({
-            "id": item["id"],
-            "question": question,
-            "expected_answer": expected_answer,
-            "generated_answer": generated_answer,
-            "expected_chunk_id": expected_chunk_id,
-            "retrieved_chunk_ids": [get_chunk_id(c) for c in retrieved_chunks],
-            "mrr": mrr,
-            "recall@1": recall_1,
-            "recall@3": recall_3,
-            "recall@5": recall_5,
-            "faithfulness_grounded": halluc.get("grounded"),
-            "faithfulness_coverage": halluc.get("coverage"),
-            "faithfulness_reason": halluc.get("reason"),
-            "accuracy_verdict": verdict,
-            "accuracy_score": accuracy_score(verdict),
-            "latency_seconds": latency,
-        })
-
-        time.sleep(2.5)  # gentle on free-tier rate limits (3 LLM calls per question)
-
-    return results
-
+# ---------------------------------------------------------------------
+# Summaries
+# ---------------------------------------------------------------------
 
 def summarize(variant_name: str, results: List[Dict]) -> Dict:
     valid = [r for r in results if "error" not in r]
@@ -134,12 +287,11 @@ def summarize(variant_name: str, results: List[Dict]) -> Dict:
         vals = [r[key] for r in valid if r.get(key) is not None]
         return round(100 * sum(vals) / len(vals), 1) if vals else None
 
-    accuracy_vals = [r["accuracy_score"] for r in valid if r.get("accuracy_score") is not None]
-
     return {
         "variant": variant_name,
         "n_questions": n,
-        "answer_accuracy_pct": round(100 * sum(accuracy_vals) / len(accuracy_vals), 1) if accuracy_vals else None,
+        "n_failed": len(results) - n,
+        "answer_accuracy_pct": pct("accuracy_score"),
         "faithfulness_grounded_pct": pct("faithfulness_grounded"),
         "avg_faithfulness_coverage": avg("faithfulness_coverage"),
         "context_precision_mrr": avg("mrr"),
@@ -172,10 +324,35 @@ def print_comparison_table(summaries: List[Dict]):
     print("=" * 100)
 
 
-def main(limit: int = None, variant: str = None):
+def print_status(data: Dict, total_questions: int) -> None:
+    """One line per variant: how far along it is with the current models."""
+    run_info = current_run_info()
+    print("\nProgress with current models "
+          f"({run_info['llm_model']} / {run_info['verifier_model']}):")
+    for name in PIPELINES:
+        rows = data["detailed_results"].get(name, [])
+        if data["run_info"].get(name) != run_info:
+            note = "not started" if not rows else "not started (saved results are from older models)"
+            print(f"  {name:<18}{note}")
+            continue
+        ok = sum(1 for r in rows if "error" not in r)
+        failed = len(rows) - ok
+        status = "complete" if ok >= total_questions else f"{ok}/{total_questions} done"
+        print(f"  {name:<18}{status}" + (f", {failed} failed (re-run to retry)" if failed else ""))
+
+
+# ---------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------
+
+def main(limit: int = None, variant: str = None, fresh: bool = False, path: Path = RESULTS_PATH) -> int:
+    if variant and variant not in PIPELINES:
+        print(f"Unknown variant '{variant}'. Choose from: {list(PIPELINES.keys())}")
+        return 1
+
     print("Loading benchmark dataset...")
-    with open("tests/benchmark_dataset.json", "r", encoding="utf-8") as f:
-        benchmark = json.load(f)
+    benchmark = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
+    total_questions = len(benchmark)
     if limit:
         benchmark = benchmark[:limit]
     print(f"Loaded {len(benchmark)} benchmark questions")
@@ -183,45 +360,40 @@ def main(limit: int = None, variant: str = None):
     print("Loading vector store and building BM25 index...")
     vector_store = get_vector_store()
     all_chunks = get_all_chunks(vector_store, EVAL_USER_ID)
+    if not all_chunks:
+        print(f"No documents found for user '{EVAL_USER_ID}'. Ingest the benchmark PDFs first, e.g.:\n"
+              "  python ingest_documents.py data/uploaded_docs/test.pdf data/uploaded_docs/test2.pdf ...")
+        return 1
     build_bm25_index(all_chunks, EVAL_USER_ID)
 
-    pipelines_to_run = PIPELINES
-    if variant:
-        if variant not in PIPELINES:
-            print(f"Unknown variant '{variant}'. Choose from: {list(PIPELINES.keys())}")
-            return
-        pipelines_to_run = {variant: PIPELINES[variant]}
+    data = load_results(path)
+    pipelines_to_run = {variant: PIPELINES[variant]} if variant else PIPELINES
 
-    all_results = {}
-    summaries = []
+    try:
+        for variant_name, pipeline_fn in pipelines_to_run.items():
+            run_variant(variant_name, pipeline_fn, vector_store, benchmark, data, path, fresh=fresh)
+    except RateLimitStop as e:
+        print("\n" + "!" * 60)
+        print("Stopped: Groq rate limit that won't clear soon (probably the daily token limit).")
+        print(f"Groq said: {str(e)[:300]}")
+        print("Progress is saved. Run the same command again after the limit resets;")
+        print("it will continue from where it stopped.")
+        print("!" * 60)
+        print_status(data, total_questions)
+        return 2
 
-    for variant_name, pipeline_fn in pipelines_to_run.items():
-        variant_results = run_variant(variant_name, pipeline_fn, vector_store, benchmark)
-        all_results[variant_name] = variant_results
-        summaries.append(summarize(variant_name, variant_results))
-
-    print_comparison_table(summaries)
-
-    # merge with existing results file instead of overwriting, so re-running
-    # one variant doesn't wipe out the others
-    results_path = Path("tests/eval_comparison_results.json")
-    if results_path.exists() and variant:
-        existing = json.loads(results_path.read_text(encoding="utf-8"))
-        existing["detailed_results"][variant] = all_results[variant]
-        existing["summary"] = [s for s in existing["summary"] if s["variant"] != variant] + summaries
-        results_path.write_text(json.dumps(existing, indent=2, default=str), encoding="utf-8")
-    else:
-        results_path.write_text(
-            json.dumps({"detailed_results": all_results, "summary": summaries}, indent=2, default=str),
-            encoding="utf-8"
-        )
-    print(f"\nResults saved to {results_path}")
+    print_comparison_table([s for s in data["summary"] if s.get("variant") in pipelines_to_run])
+    print_status(data, total_questions)
+    print(f"\nResults saved to {path}")
+    return 0
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=None, help="Only run first N questions (for a quick test)")
     parser.add_argument("--variant", type=str, default=None,
-                         help="Only run one named variant (e.g. 'Hybrid+Reranker') instead of all 4 — useful to re-run a single variant that got cut off by a rate limit")
+                        help=f"Only run one variant: {', '.join(PIPELINES)}")
+    parser.add_argument("--fresh", action="store_true",
+                        help="Ignore saved progress for the variant(s) being run and start over")
     args = parser.parse_args()
-    main(limit=args.limit, variant=args.variant)
+    sys.exit(main(limit=args.limit, variant=args.variant, fresh=args.fresh))
