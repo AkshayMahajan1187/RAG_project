@@ -3,7 +3,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from core.agents.generator import generate_answer, get_llm
 from core.agents.hallucination_checker import check_hallucination
-from core.agents.query_rewriter import resolve_retrieval_query
+from core.agents.query_rewriter import needs_contextual_rewrite, resolve_retrieval_query
 from core.agents.retriever_agent import retrieve
 from core.utils.confidence import calculate_evidence_confidence
 from core.utils.trust import assess_trust
@@ -13,6 +13,11 @@ RETRY_INSTRUCTION = (
     "by the context. Re-answer using ONLY what is explicitly stated above, "
     "and drop anything you can't directly point to."
 )
+
+
+def _top(confidence: dict) -> float:
+    score = confidence.get("top_score")
+    return float("-inf") if score is None else score
 
 
 def reformulate_query(original_query: str) -> str:
@@ -59,7 +64,10 @@ def answer_question(
         planner_topic=planner_topic,
     )
 
-    is_follow_up = bool(conversation_context)
+    # Only a genuine follow-up ("explain both", "why?") should get the
+    # "don't repeat the previous answer" instruction. A fresh question asked
+    # later in the same chat is not a follow-up just because history exists.
+    is_follow_up = bool(conversation_context) and needs_contextual_rewrite(display_query, planner_topic)
     chunks = retrieve(retrieval_query, vector_store, user_id, k=k)
     confidence = calculate_evidence_confidence(chunks)
 
@@ -71,7 +79,7 @@ def answer_question(
             new_chunks = retrieve(reformulated_query, vector_store, user_id, k=k)
             new_confidence = calculate_evidence_confidence(new_chunks)
             if new_confidence["level"] not in ("low", "none") or (
-                new_confidence.get("top_score", -999) > confidence.get("top_score", -999)
+                _top(new_confidence) > _top(confidence)
             ):
                 chunks = new_chunks
                 confidence = new_confidence

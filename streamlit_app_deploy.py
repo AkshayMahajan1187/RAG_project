@@ -1,6 +1,5 @@
 import streamlit as st
 import uuid
-from pathlib import Path
 
 from core.retrieval.vector_store import get_vector_store, add_documents
 from core.retrieval.hybrid_search import build_bm25_index, get_all_chunks
@@ -8,6 +7,7 @@ from core.agents.planner import route_and_execute
 from core.memory.session_manager import SessionMemoryManager
 from core.ingestion.loader import load_document
 from core.ingestion.chunker import chunk_documents
+from core.utils.paths import user_upload_path
 import extra_streamlit_components as stx
 
 
@@ -34,9 +34,6 @@ def init_pipeline():
 
 
 vector_store = init_pipeline()
-
-UPLOAD_DIR = Path("data/uploaded_docs")
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 
 # --- Session setup ---
@@ -159,7 +156,8 @@ with st.sidebar:
         if st.button("📤 Ingest document", use_container_width=True):
             with st.spinner(f"Processing {uploaded_file.name}..."):
                 try:
-                    save_path = UPLOAD_DIR / uploaded_file.name
+                    # per-user folder: two users uploading "notes.pdf" no longer overwrite each other
+                    save_path = user_upload_path(st.session_state.user_id, uploaded_file.name)
                     with open(save_path, "wb") as f:
                         f.write(uploaded_file.getvalue())
 

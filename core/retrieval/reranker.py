@@ -2,17 +2,19 @@ import math
 from typing import List
 
 from langchain_core.documents import Document
-from sentence_transformers import CrossEncoder
 
-from config import TOP_K_RERANK, RERANK_RRF_WEIGHT, RERANK_CE_WEIGHT
+from config import TOP_K_RERANK, RERANK_RRF_WEIGHT, RERANK_CE_WEIGHT, RERANKER_MODEL
 
 _reranker = None
 
 
-def get_reranker() -> CrossEncoder:
+def get_reranker():
     global _reranker
     if _reranker is None:
-        _reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+        # Imported lazily: sentence-transformers pulls in torch, which is slow
+        # to import and not needed by code paths (or tests) that never rerank.
+        from sentence_transformers import CrossEncoder
+        _reranker = CrossEncoder(RERANKER_MODEL)
     return _reranker
 
 

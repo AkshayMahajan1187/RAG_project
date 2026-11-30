@@ -18,6 +18,19 @@ def build_bm25_index(chunks: List[Document], user_id: str) -> None:
     print(f"BM25 index built for user {user_id} with {len(chunks)} chunks")
 
 
+def has_bm25_index(user_id: str) -> bool:
+    return user_id in _bm25_indexes
+
+
+def ensure_bm25_index(vector_store: Chroma, user_id: str) -> None:
+    """Build this user's BM25 index from the vector store if this process
+    hasn't built it yet (e.g. after a server restart). Without this, hybrid
+    search silently degrades to semantic-only for everyone except the user
+    whose index was built at startup."""
+    if not has_bm25_index(user_id):
+        build_bm25_index(get_all_chunks(vector_store, user_id), user_id)
+
+
 def semantic_search(vector_store: Chroma, query: str, user_id: str, k: int = TOP_K_RETRIEVAL) -> List[Document]:
     return vector_store.similarity_search(query, k=k, filter={"user_id": user_id})
 

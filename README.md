@@ -84,16 +84,20 @@ Rather than assuming the architecture choices (hybrid search, reranking) actuall
 - **Retrieval Recall@1/3/5** — whether the correct chunk was found within the top-K results
 - **Latency** — end-to-end time per query
 
-**Results (56 questions, 4 pipeline variants):**
+**Results (like-for-like on the 30 questions all 4 variants were run on):**
 
 | Variant | Accuracy | Faithfulness | Precision (MRR) | Recall@1 | Recall@3 | Recall@5 |
 |---|---|---|---|---|---|---|
 | Vector-only | 98.3% | 93.3% | 0.652 | 50.0% | 76.7% | 83.3% |
 | BM25-only | 98.3% | 100.0% | 0.504 | 33.3% | 66.7% | 70.0% |
 | Hybrid | 96.7% | 90.9% | 0.619 | 46.7% | 70.0% | 83.3% |
-| **Hybrid + Reranker** | **100.0%** | **91.1%** | **0.771** | **64.3%** | **91.1%** | **91.1%** |
+| **Hybrid + Reranker** | **100.0%** | 90.0% | **0.706** | **53.3%** | **90.0%** | **90.0%** |
 
-**Takeaway:** Hybrid+Reranker wins decisively across the board — best answer accuracy, best retrieval precision (MRR), and the highest recall at every cutoff (91.1% chance the correct source is in the top 3 results, vs 67-77% for the simpler methods), while faithfulness stays consistent with the other variants (~91%). BM25-only shows the opposite pattern worth noting — perfect faithfulness (100%) but the weakest retrieval — a useful illustration that "faithful to retrieved context" and "retrieved the right context" are two different things worth measuring separately. Hybrid+Reranker is the pipeline used in production.
+On the full 56-question benchmark (run for Hybrid + Reranker only) it scores MRR 0.771, Recall@1 64.3%, Recall@3/5 91.1%, faithfulness 91.1%. The three baselines were cut short at 30 questions by the Groq daily token limit (see Engineering Notes), so only the 30-question table is a fair comparison. Regenerate it from the saved results with `python tests/compare_matched.py` (no API key needed).
+
+**Takeaway:** Hybrid+Reranker gives the best retrieval: the highest MRR and the highest recall at every cutoff (90% chance the correct source is in the top 3, vs 67–77% for the simpler methods). Answer accuracy is 97–100% for every variant, so on this benchmark it doesn't separate them; the questions are LLM-generated from the same documents and graded by an 8B judge, and a harder benchmark would be needed to measure answer-quality differences. Faithfulness is similar across variants (~90–93%), except BM25-only at 100% despite the weakest retrieval — a useful illustration that "faithful to retrieved context" and "retrieved the right context" are different things worth measuring separately. Hybrid+Reranker is the pipeline used in production.
+
+> Note: the benchmark predates the evidence-confidence fix (confidence is now based on the cross-encoder score alone), which affects when the pipeline reformulates queries. Re-running `python tests/run_pipeline_eval.py` on all 56 questions for all variants is the next step.
 
 ---
 
@@ -129,14 +133,32 @@ Create a `.env` file:
 GROQ_API_KEY=your_key_here
 ```
 
-Ingest documents:
+There are two ways to run it:
+
+**Option A — single app (same as the live demo).** Upload PDFs from the sidebar; each browser gets its own private document space.
 ```bash
-python ingest_documents.py data/uploaded_docs/your_file.pdf
+streamlit run streamlit_app_deploy.py
 ```
 
-Run locally:
+**Option B — FastAPI backend + Streamlit frontend.** Ingest documents from the command line (they go to the `default` user, which the local frontend uses), then start both processes in separate terminals:
 ```bash
+python ingest_documents.py data/uploaded_docs/cn_notes.pdf data/uploaded_docs/NLP_Notes.pdf
+uvicorn api.main:app --port 8000
 streamlit run streamlit_app.py
+```
+
+Every API endpoint is scoped to the `user_id` in the request (default: `default`). There is no login, so a `user_id` acts like a bearer token — use a random UUID for anything beyond local testing, and add real authentication before exposing the API publicly.
+
+### Tests
+
+The unit tests run offline in a few seconds — LLMs, the embedder, the cross-encoder and the vector store are replaced by fakes, so no API key or model download is needed:
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+They also run on every push and pull request via GitHub Actions. For a live end-to-end check against the real models (needs `GROQ_API_KEY`, spends tokens):
+```bash
+python scripts/smoke_pipeline.py data/uploaded_docs/test.pdf data/uploaded_docs/test2.pdf
 ```
 
 ---
