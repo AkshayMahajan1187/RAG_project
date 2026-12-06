@@ -9,6 +9,14 @@ Usage (from the repo root):
     python tests/run_pipeline_eval.py --variant Hybrid+Reranker
     python tests/run_pipeline_eval.py --limit 3                # quick smoke test
     python tests/run_pipeline_eval.py --variant Hybrid --fresh # discard saved progress
+    python tests/run_pipeline_eval.py --rescore                # re-apply the answer key, no LLM calls
+
+Answer key: each question names the chunk that answers it (expected_chunk_id)
+plus a fingerprint of that chunk's text. Before running, the runner checks
+both against the vector store and refuses to run if they have drifted apart
+(a PDF not ingested, or chunking / PDF extraction changed), because retrieval
+scores would otherwise be silently wrong. Saved rows are always re-scored
+against the current answer key.
 
 Resumable — built for the Groq free tier:
 - Results are saved to tests/eval_comparison_results.json after EVERY question.
@@ -54,7 +62,8 @@ from core.agents.generator import generate_answer
 from core.agents.hallucination_checker import check_hallucination
 
 from eval_metrics import (
-    reciprocal_rank, recall_at_k, judge_answer_accuracy, accuracy_score, get_chunk_id
+    reciprocal_rank, recall_at_k, reciprocal_rank_ids, recall_at_k_ids,
+    judge_answer_accuracy, accuracy_score, get_chunk_id, chunk_fingerprint
 )
 
 
@@ -225,13 +234,59 @@ def saved_progress(data: Dict, variant: str, run_info: Dict, fresh: bool) -> Dic
     return {r["id"]: r for r in data["detailed_results"].get(variant, []) if "error" not in r}
 
 
+def write_results(path: Path, data: Dict) -> None:
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+    os.replace(tmp, path)  # atomic: a crash mid-write can't corrupt the results file
+
+
 def save_variant(path: Path, data: Dict, variant: str, rows: List[Dict], run_info: Dict) -> None:
     data["detailed_results"][variant] = rows
     data["run_info"][variant] = run_info
     data["summary"] = [s for s in data["summary"] if s.get("variant") != variant] + [summarize(variant, rows)]
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
-    os.replace(tmp, path)  # atomic: a crash mid-write can't corrupt the results file
+    write_results(path, data)
+
+
+def rescore(data: Dict, benchmark: List[Dict]) -> None:
+    """Re-apply the current answer key to saved results, with no LLM calls.
+
+    Retrieval metrics are recomputed from each row's saved retrieved_chunk_ids,
+    and rows for questions no longer in the benchmark are dropped. Accuracy and
+    faithfulness don't depend on the answer key, so they are kept as they are.
+    """
+    by_id = {item["id"]: item for item in benchmark}
+    for variant, rows in data["detailed_results"].items():
+        kept = []
+        for row in rows:
+            item = by_id.get(row["id"])
+            if item is None:
+                continue
+            if "error" not in row and "retrieved_chunk_ids" in row:
+                ids, expected = row["retrieved_chunk_ids"], item["expected_chunk_id"]
+                row["expected_chunk_id"] = expected
+                row["mrr"] = reciprocal_rank_ids(ids, expected)
+                for k in (1, 3, 5):
+                    row[f"recall@{k}"] = recall_at_k_ids(ids, expected, k)
+            kept.append(row)
+        data["detailed_results"][variant] = kept
+    data["summary"] = [summarize(name, rows) for name, rows in data["detailed_results"].items() if rows]
+
+
+def answer_key_problems(benchmark: List[Dict], chunks) -> List[str]:
+    """Questions whose expected chunk is missing from the vector store, or whose
+    chunk id now holds different text. Either means the answer key and the
+    ingested documents have drifted apart (a PDF not ingested, or chunking / PDF
+    extraction changed), and retrieval scores for those questions would be
+    silently wrong."""
+    stored = {get_chunk_id(c): chunk_fingerprint(c.page_content) for c in chunks}
+    problems = []
+    for item in benchmark:
+        expected = item["expected_chunk_id"]
+        if expected not in stored:
+            problems.append(f"{item['id']}: {expected} is not in the vector store")
+        elif item.get("expected_chunk_fingerprint") not in (None, stored[expected]):
+            problems.append(f"{item['id']}: {expected} now contains different text")
+    return problems
 
 
 def run_variant(variant_name: str, pipeline_fn: Callable, vector_store, benchmark: List[Dict],
@@ -345,17 +400,28 @@ def print_status(data: Dict, total_questions: int) -> None:
 # Entry point
 # ---------------------------------------------------------------------
 
-def main(limit: int = None, variant: str = None, fresh: bool = False, path: Path = RESULTS_PATH) -> int:
+def main(limit: int = None, variant: str = None, fresh: bool = False, path: Path = RESULTS_PATH,
+         rescore_only: bool = False) -> int:
     if variant and variant not in PIPELINES:
         print(f"Unknown variant '{variant}'. Choose from: {list(PIPELINES.keys())}")
         return 1
 
     print("Loading benchmark dataset...")
-    benchmark = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
-    total_questions = len(benchmark)
-    if limit:
-        benchmark = benchmark[:limit]
+    full_benchmark = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
+    total_questions = len(full_benchmark)
+    benchmark = full_benchmark[:limit] if limit else full_benchmark
     print(f"Loaded {len(benchmark)} benchmark questions")
+
+    # Saved rows are always scored against the current answer key.
+    data = load_results(path)
+    rescore(data, full_benchmark)
+
+    if rescore_only:
+        write_results(path, data)
+        print("Re-scored saved results against the current answer key (no LLM calls).")
+        print_comparison_table(data["summary"])
+        print_status(data, total_questions)
+        return 0
 
     print("Loading vector store and building BM25 index...")
     vector_store = get_vector_store()
@@ -364,9 +430,17 @@ def main(limit: int = None, variant: str = None, fresh: bool = False, path: Path
         print(f"No documents found for user '{EVAL_USER_ID}'. Ingest the benchmark PDFs first, e.g.:\n"
               "  python ingest_documents.py data/uploaded_docs/test.pdf data/uploaded_docs/test2.pdf ...")
         return 1
+    problems = answer_key_problems(full_benchmark, all_chunks)
+    if problems:
+        print(f"The benchmark's answer key doesn't match the vector store ({len(problems)} question(s)):")
+        for p in problems[:5]:
+            print(f"  {p}")
+        print("Ingest exactly the PDFs listed in the README with the current CHUNK_SIZE / CHUNK_OVERLAP.\n"
+              "If chunking or PDF extraction changed on purpose, the answer key has to be updated first;\n"
+              "otherwise retrieval scores would be silently wrong.")
+        return 1
     build_bm25_index(all_chunks, EVAL_USER_ID)
 
-    data = load_results(path)
     pipelines_to_run = {variant: PIPELINES[variant]} if variant else PIPELINES
 
     try:
@@ -395,5 +469,7 @@ if __name__ == "__main__":
                         help=f"Only run one variant: {', '.join(PIPELINES)}")
     parser.add_argument("--fresh", action="store_true",
                         help="Ignore saved progress for the variant(s) being run and start over")
+    parser.add_argument("--rescore", action="store_true",
+                        help="Re-score saved results against the current answer key; no API key or LLM calls")
     args = parser.parse_args()
-    sys.exit(main(limit=args.limit, variant=args.variant, fresh=args.fresh))
+    sys.exit(main(limit=args.limit, variant=args.variant, fresh=args.fresh, rescore_only=args.rescore))

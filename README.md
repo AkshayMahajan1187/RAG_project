@@ -75,7 +75,7 @@ Runs entirely on free-tier APIs — no paid infrastructure, developed and tested
 
 Rather than assuming the architecture choices (hybrid search, reranking) actually improve results, I built a benchmark framework to measure it directly.
 
-**Benchmark:** 56 question-answer pairs, semi-automatically generated (LLM-assisted, human spot-checked) from 6 source documents across 3 subjects (compiler design, computer networks, NLP) — chosen to test retrieval across genuinely different domains, not just one subject repeated.
+**Benchmark:** 52 question-answer pairs, semi-automatically generated (LLM-assisted, human spot-checked) from 4 documents across 3 subjects (compiler design, computer networks, NLP) — chosen to test retrieval across genuinely different domains, not just one subject repeated. Each question records the chunk that answers it, plus a fingerprint of that chunk's text.
 
 **Metrics measured per pipeline variant:**
 - **Answer Accuracy** — LLM-as-judge comparison against expected answers
@@ -84,25 +84,23 @@ Rather than assuming the architecture choices (hybrid search, reranking) actuall
 - **Retrieval Recall@1/3/5** — whether the correct chunk was found within the top-K results
 - **Latency** — end-to-end time per query
 
-**Results (like-for-like on the 30 questions all 4 variants were run on):**
+**Results** (current models: `openai/gpt-oss-20b` generator and accuracy judge, `openai/gpt-oss-120b` faithfulness checker), like-for-like on the 39 questions all 4 variants have completed so far:
 
-| Variant | Accuracy | Faithfulness | Precision (MRR) | Recall@1 | Recall@3 | Recall@5 |
-|---|---|---|---|---|---|---|
-| Vector-only | 98.3% | 93.3% | 0.652 | 50.0% | 76.7% | 83.3% |
-| BM25-only | 98.3% | 100.0% | 0.504 | 33.3% | 66.7% | 70.0% |
-| Hybrid | 96.7% | 90.9% | 0.619 | 46.7% | 70.0% | 83.3% |
-| **Hybrid + Reranker** | **100.0%** | 90.0% | **0.706** | **53.3%** | **90.0%** | **90.0%** |
+| Variant | Accuracy | Faithfulness | Precision (MRR) | Recall@1 | Recall@3 | Recall@5 | Latency |
+|---|---|---|---|---|---|---|---|
+| Vector-only | 97.4% | 71.1% | 0.804 | 69.2% | 87.2% | 94.9% | 6.9s |
+| BM25-only | 93.6% | 66.7% | 0.676 | 56.4% | 79.5% | 82.1% | 8.3s |
+| Hybrid | 100.0% | 74.4% | 0.791 | 69.2% | 82.1% | 92.3% | 7.7s |
+| **Hybrid + Reranker** | **100.0%** | **79.5%** | **0.850** | **76.9%** | **92.3%** | **97.4%** | **4.6s** |
 
-On the full 56-question benchmark (run for Hybrid + Reranker only) it scores MRR 0.771, Recall@1 64.3%, Recall@3/5 91.1%, faithfulness 91.1%. The three baselines were cut short at 30 questions by the Groq daily token limit (see Engineering Notes), so only the 30-question table is a fair comparison. Regenerate it from the saved results with `python tests/compare_matched.py` (no API key needed).
+On all 52 questions (BM25-only is still at 39/52 because of the Groq daily token limit), Hybrid + Reranker scores MRR 0.878, Recall@1 80.8%, Recall@3 94.2%, Recall@5 98.1% and faithfulness 80.8%, against MRR 0.818 / 0.815 for Vector-only / Hybrid. Regenerate the like-for-like table from the saved results with `python tests/compare_matched.py` (no API key needed).
 
-**Takeaway:** Hybrid+Reranker gives the best retrieval: the highest MRR and the highest recall at every cutoff (90% chance the correct source is in the top 3, vs 67–77% for the simpler methods). Answer accuracy is 97–100% for every variant, so on this benchmark it doesn't separate them; the questions are LLM-generated from the same documents and graded by an 8B judge, and a harder benchmark would be needed to measure answer-quality differences. Faithfulness is similar across variants (~90–93%), except BM25-only at 100% despite the weakest retrieval — a useful illustration that "faithful to retrieved context" and "retrieved the right context" are different things worth measuring separately. Hybrid+Reranker is the pipeline used in production.
+**Takeaway:** Hybrid+Reranker gives the best retrieval on every metric: the correct source is ranked first 77% of the time (vs 56–69%) and is in the top 3 92% of the time (vs 80–87%). It is also the most faithful and the fastest, because it passes 5 chunks to the LLM instead of 10. Hybrid without the reranker is no better than vector-only here; BM25 is the weakest retriever and drags the fusion down (its whitespace tokenizer keeps punctuation, so "TCP?" doesn't match "TCP"). Answer accuracy is 94–100% for every variant, so it doesn't separate them: the questions are generated from single chunks and are textbook-like, so the model can often answer even with weaker retrieval. Faithfulness (67–81%) is lower than in earlier runs with the retired Llama models; the 120B checker is a stricter judge. "Faithful to the retrieved context" and "retrieved the right context" are measured separately for exactly this reason. Hybrid+Reranker is the pipeline used in production.
 
-> Note: these numbers were measured with the earlier Llama models (Groq retired them in 2026) and before the evidence-confidence fix. Re-running all 56 questions for all variants with the current models is the next step.
-
-**Re-running the benchmark.** The runner is resumable, because a full run (56 questions × 4 variants × 3 LLM calls) doesn't fit in one day of Groq's free tier:
+**Re-running the benchmark.** The runner is resumable, because a full run (52 questions × 4 variants × 3 LLM calls) doesn't fit in one day of Groq's free tier:
 ```bash
-# once: load the 6 benchmark PDFs for the local "default" user
-python ingest_documents.py data/uploaded_docs/test.pdf data/uploaded_docs/test2.pdf data/uploaded_docs/NLP_Notes.pdf data/uploaded_docs/unit4.pdf data/uploaded_docs/cn_notes.pdf data/uploaded_docs/nlp_assignment3.pdf
+# once: load the benchmark PDFs for the local "default" user
+python ingest_documents.py data/uploaded_docs/test.pdf data/uploaded_docs/test2.pdf data/uploaded_docs/NLP_Notes.pdf data/uploaded_docs/cn_notes.pdf data/uploaded_docs/nlp_assignment3.pdf
 
 python tests/run_pipeline_eval.py --limit 3     # optional smoke test (~9 LLM calls)
 python tests/run_pipeline_eval.py               # run again each day until all variants are complete
@@ -110,13 +108,16 @@ python tests/compare_matched.py                 # like-for-like table
 ```
 Results are saved after every question. When the daily token limit is hit the run stops, and the same command continues from where it stopped once the limit resets. Short per-minute limits are waited out automatically. Questions where an LLM call failed are recorded as failures and retried, instead of being scored as wrong answers. Saved progress is reused only if it was produced with the same models; use `--variant <name>` to run one variant and `--fresh` to start a variant over.
 
+Before running, the runner checks that every expected chunk exists in the vector store and still holds the same text (by fingerprint), and refuses to run if not: a missing PDF or a change to chunking or PDF extraction would otherwise make retrieval scores silently wrong. Saved results are always scored against the current answer key; `python tests/run_pipeline_eval.py --rescore` re-applies it without any LLM calls.
+
 ---
 
 ## Engineering Notes
 
 - **Groq free-tier daily token limit (100k tokens/day on the 70b judge model):** running the full evaluation (56 questions × 4 pipeline variants × 2 LLM-judge calls each) exceeded the daily quota partway through the first full run, breaking faithfulness results for the last-tested variant. Diagnosed from the actual API error rather than guessing, then fixed two ways: moved the simpler accuracy-grading task to a smaller model to reduce load on the daily-limited model, and added the ability to re-run a single pipeline variant in isolation — so the affected variant was re-measured the next day without repeating the full comparison. Later, the runner was made fully resumable (saved after every question, stops cleanly on the daily limit), and it now detects LLM errors that the pipeline returns as text, which had previously been scored as wrong or ungrounded answers.
+- **Benchmark answer-key drift:** re-running the benchmark with the current models, retrieval recall dropped by about 25 points. Rather than trusting the number, I traced it to the answer key: one benchmark PDF was a byte-identical copy of another and was (correctly) skipped by the ingestion dedupe, so 11 questions pointed at chunks that no longer existed; and a PyMuPDF upgrade had shifted the chunk numbering of another PDF by one, so 10 more questions pointed at a neighbouring chunk with different text. I re-mapped the answer key (verified against the chunk text), removed 3 resulting duplicate questions and 1 generated from an unreadable handwritten scan, re-scored the saved results without any new LLM calls, and added a fingerprint check so the runner refuses to run if the answer key and the vector store drift apart again.
 - **Corrupted / image-only PDFs:** discovered that PDF corruption can be introduced by opening binary files directly in a text-oriented editor; also found that some "text-looking" PDFs are actually rendered as flattened images with no extractable text layer at all (confirmed via character-count checks, not assumption).
-- **PPT-derived PDF noise:** slide-converted PDFs introduced stray control characters and thin/low-content pages (title slides, link-only slides); handled with a general control-character stripping function and a minimum-word-count filter, rather than patching each symptom individually.
+- **PPT-derived PDF noise:** slide-converted PDFs introduced stray control characters and thin/low-content pages (title slides, link-only slides); handled with a general control-character stripping function at ingestion and a minimum-word-count filter when generating benchmark questions, rather than patching each symptom individually.
 
 ---
 

@@ -153,13 +153,19 @@ def test_results_from_other_models_are_not_reused(tmp_path, monkeypatch):
     assert api.generated == []
 
 
+def stored_chunks(benchmark=BENCHMARK):
+    from langchain_core.documents import Document
+    return [Document(page_content=f"text of {item['id']}", metadata={"chunk_id": item["expected_chunk_id"]})
+            for item in benchmark]
+
+
 def test_main_returns_2_on_daily_limit_then_finishes(tmp_path, monkeypatch, capsys):
     dataset = tmp_path / "dataset.json"
     dataset.write_text(json.dumps(BENCHMARK), encoding="utf-8")
     results = tmp_path / "results.json"
     monkeypatch.setattr(rpe, "DATASET_PATH", dataset)
     monkeypatch.setattr(rpe, "get_vector_store", lambda: None)
-    monkeypatch.setattr(rpe, "get_all_chunks", lambda vs, user: ["chunk"])
+    monkeypatch.setattr(rpe, "get_all_chunks", lambda vs, user: stored_chunks())
     monkeypatch.setattr(rpe, "build_bm25_index", lambda chunks, user: None)
     monkeypatch.setattr(rpe, "PIPELINES", {"Hybrid": pipeline, "BM25-only": pipeline})
 
@@ -184,3 +190,84 @@ def test_main_refuses_to_run_without_documents(tmp_path, monkeypatch, capsys):
 
     assert rpe.main(path=tmp_path / "results.json") == 1
     assert "Ingest the benchmark PDFs first" in capsys.readouterr().out
+
+
+def test_rescore_applies_new_answer_key_without_llm_calls(tmp_path, monkeypatch):
+    path = tmp_path / "results.json"
+    api = FakeAPI(monkeypatch, fail={"question 5?": ("check", "Connection reset by peer", 1)})
+    run(path)  # q1..q4 scored, q5 is an error row
+    data = rpe.load_results(path)
+    assert data["detailed_results"]["Hybrid"][0]["mrr"] == 1.0
+
+    # new answer key: q1 now expects a chunk that was never retrieved, q2 was removed
+    new_key = [dict(item) for item in BENCHMARK if item["id"] != "q2"]
+    new_key[0]["expected_chunk_id"] = "doc.pdf_page2_chunk9"
+    api.generated.clear()
+    rpe.rescore(data, new_key)
+
+    rows = {r["id"]: r for r in data["detailed_results"]["Hybrid"]}
+    assert api.generated == []
+    assert set(rows) == {"q1", "q3", "q4", "q5"}
+    assert rows["q1"]["mrr"] == 0.0 and rows["q1"]["recall@5"] is False
+    assert rows["q1"]["expected_chunk_id"] == "doc.pdf_page2_chunk9"
+    assert rows["q1"]["accuracy_score"] == 1.0  # answer scores are untouched
+    assert rows["q3"]["mrr"] == 1.0
+    assert "error" in rows["q5"]
+    summary = data["summary"][0]
+    assert summary["n_questions"] == 3 and summary["context_precision_mrr"] == pytest.approx(0.667, abs=1e-3)
+
+
+def test_answer_key_problems_detects_missing_and_changed_chunks():
+    from eval_metrics import chunk_fingerprint
+    key = [dict(item) for item in BENCHMARK[:3]]
+    chunks = stored_chunks(key[:2])
+    key[0]["expected_chunk_fingerprint"] = chunk_fingerprint("text  of\nq1")  # whitespace doesn't matter
+    key[1]["expected_chunk_fingerprint"] = chunk_fingerprint("what this chunk used to say")
+
+    problems = rpe.answer_key_problems(key, chunks)
+
+    assert problems == [
+        "q2: doc.pdf_page1_chunk2 now contains different text",
+        "q3: doc.pdf_page1_chunk3 is not in the vector store",
+    ]
+
+
+def test_main_refuses_to_run_when_answer_key_has_drifted(tmp_path, monkeypatch, capsys):
+    dataset = tmp_path / "dataset.json"
+    dataset.write_text(json.dumps(BENCHMARK), encoding="utf-8")
+    monkeypatch.setattr(rpe, "DATASET_PATH", dataset)
+    monkeypatch.setattr(rpe, "get_vector_store", lambda: None)
+    monkeypatch.setattr(rpe, "get_all_chunks", lambda vs, user: stored_chunks(BENCHMARK[:4]))
+    api = FakeAPI(monkeypatch)
+
+    assert rpe.main(path=tmp_path / "results.json") == 1
+    assert "answer key doesn't match the vector store (1 question(s))" in capsys.readouterr().out
+    assert api.generated == []
+
+
+def test_main_rescore_only_needs_no_vector_store(tmp_path, monkeypatch):
+    dataset = tmp_path / "dataset.json"
+    dataset.write_text(json.dumps(BENCHMARK), encoding="utf-8")
+    path = tmp_path / "results.json"
+    FakeAPI(monkeypatch)
+    run(path)
+    monkeypatch.setattr(rpe, "DATASET_PATH", dataset)
+
+    def no_store():
+        raise AssertionError("--rescore must not open the vector store")
+    monkeypatch.setattr(rpe, "get_vector_store", no_store)
+
+    assert rpe.main(path=path, rescore_only=True) == 0
+    assert saved(path)["summary"][0]["n_questions"] == 5
+
+
+def test_shipped_answer_key_is_well_formed():
+    dataset = json.loads((rpe.DATASET_PATH).read_text(encoding="utf-8"))
+    ids = [item["id"] for item in dataset]
+    assert len(ids) == len(set(ids))
+    assert len({item["question"].lower() for item in dataset}) == len(dataset)
+    for item in dataset:
+        assert item["expected_chunk_id"].startswith(item["expected_filename"] + f"_page{item['expected_page']}_")
+        assert len(item["expected_chunk_fingerprint"]) == 12
+    # unit4.pdf is a byte-identical copy of test.pdf and gets deduplicated at ingest
+    assert not any(item["expected_filename"] == "unit4.pdf" for item in dataset)
