@@ -13,6 +13,7 @@ Design notes (read before extending):
     a few K values instead of two separately-named identical numbers.
 """
 
+import hashlib
 import json
 import re
 from typing import List, Optional
@@ -43,22 +44,36 @@ def get_chunk_id(doc: Document) -> str:
     return doc.metadata.get("chunk_id", doc.page_content[:50])
 
 
+def chunk_fingerprint(text: str) -> str:
+    """Short hash of a chunk's text (whitespace-normalised). The benchmark stores
+    one per question so the runner can tell when a chunk id still exists but now
+    holds different text, e.g. after a chunking or PDF-extraction change."""
+    return hashlib.sha1(" ".join(text.split()).encode("utf-8")).hexdigest()[:12]
+
+
 # ---------------------------------------------------------------------
 # Retrieval metrics
 # ---------------------------------------------------------------------
 
-def reciprocal_rank(retrieved_chunks: List[Document], expected_chunk_id: str) -> float:
+def reciprocal_rank_ids(retrieved_ids: List[str], expected_chunk_id: str) -> float:
     """MRR contribution for one question: 1/rank if found, else 0."""
-    for rank, chunk in enumerate(retrieved_chunks, start=1):
-        if get_chunk_id(chunk) == expected_chunk_id:
+    for rank, chunk_id in enumerate(retrieved_ids, start=1):
+        if chunk_id == expected_chunk_id:
             return round(1.0 / rank, 4)
     return 0.0
 
 
-def recall_at_k(retrieved_chunks: List[Document], expected_chunk_id: str, k: int) -> bool:
+def recall_at_k_ids(retrieved_ids: List[str], expected_chunk_id: str, k: int) -> bool:
     """Was the expected chunk present in the top-k retrieved chunks?"""
-    top_k = retrieved_chunks[:k]
-    return any(get_chunk_id(c) == expected_chunk_id for c in top_k)
+    return expected_chunk_id in retrieved_ids[:k]
+
+
+def reciprocal_rank(retrieved_chunks: List[Document], expected_chunk_id: str) -> float:
+    return reciprocal_rank_ids([get_chunk_id(c) for c in retrieved_chunks], expected_chunk_id)
+
+
+def recall_at_k(retrieved_chunks: List[Document], expected_chunk_id: str, k: int) -> bool:
+    return recall_at_k_ids([get_chunk_id(c) for c in retrieved_chunks], expected_chunk_id, k)
 
 
 # ---------------------------------------------------------------------
