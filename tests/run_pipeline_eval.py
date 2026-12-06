@@ -10,6 +10,13 @@ Usage (from the repo root):
     python tests/run_pipeline_eval.py --limit 3                # quick smoke test
     python tests/run_pipeline_eval.py --variant Hybrid --fresh # discard saved progress
     python tests/run_pipeline_eval.py --rescore                # re-apply the answer key, no LLM calls
+    python tests/run_pipeline_eval.py --retrieval-only         # retrieval metrics only, no LLM calls
+
+Retrieval-only mode runs each variant's retrieval on every question and scores
+MRR / Recall@K, with no Groq calls (it still loads the local embedder and
+cross-encoder). It takes about a minute, so use it to try a retrieval change
+before spending a day of API quota on the full run. Results go to
+tests/retrieval_eval_results.json; the full-run results file is not touched.
 
 Answer key: each question names the chunk that answers it (expected_chunk_id)
 plus a fingerprint of that chunk's text. Before running, the runner checks
@@ -24,7 +31,8 @@ Resumable — built for the Groq free tier:
   retries ones that failed, so a run cut off by the daily token limit
   continues where it stopped the next day.
 - Saved progress is only reused if it was produced with the same models
-  (LLM_MODEL / VERIFIER_LLM_MODEL); otherwise that variant starts fresh.
+  (LLM_MODEL / VERIFIER_LLM_MODEL) and, for variants that use BM25, the same
+  BM25 tokenizer version; otherwise that variant starts fresh.
 - A short rate-limit wait ("try again in 20s") is slept through; a long one
   (the daily limit) stops the run with progress saved.
 - The answer generator, the hallucination checker and the accuracy judge all
@@ -55,7 +63,7 @@ from config import TOP_K_RETRIEVAL, TOP_K_RERANK, LLM_MODEL, VERIFIER_LLM_MODEL
 from core.retrieval.vector_store import get_vector_store
 from core.retrieval.hybrid_search import (
     semantic_search, bm25_search, hybrid_search,
-    build_bm25_index, get_all_chunks
+    build_bm25_index, get_all_chunks, BM25_TOKENIZER_VERSION
 )
 from core.retrieval.reranker import rerank
 from core.agents.generator import generate_answer
@@ -69,6 +77,7 @@ from eval_metrics import (
 
 EVAL_USER_ID = "default"
 RESULTS_PATH = ROOT / "tests" / "eval_comparison_results.json"
+RETRIEVAL_RESULTS_PATH = ROOT / "tests" / "retrieval_eval_results.json"
 DATASET_PATH = ROOT / "tests" / "benchmark_dataset.json"
 
 PAUSE_BETWEEN_QUESTIONS = 2.5   # seconds; gentle on per-minute limits
@@ -104,6 +113,9 @@ PIPELINES = {
     "Hybrid": hybrid_pipeline,
     "Hybrid+Reranker": hybrid_rerank_pipeline,
 }
+
+# Variants whose retrieved chunks change when the BM25 tokenizer changes.
+BM25_VARIANTS = {"BM25-only", "Hybrid", "Hybrid+Reranker"}
 
 
 # ---------------------------------------------------------------------
@@ -211,8 +223,12 @@ def evaluate_with_retry(item: Dict, pipeline_fn: Callable, vector_store) -> Dict
 # Results file (saved after every question)
 # ---------------------------------------------------------------------
 
-def current_run_info() -> Dict:
-    return {"llm_model": LLM_MODEL, "verifier_model": VERIFIER_LLM_MODEL}
+def current_run_info(variant: Optional[str] = None) -> Dict:
+    """What a saved row depends on. Rows are only reused if this matches."""
+    info = {"llm_model": LLM_MODEL, "verifier_model": VERIFIER_LLM_MODEL}
+    if variant in BM25_VARIANTS:
+        info["bm25_tokenizer"] = BM25_TOKENIZER_VERSION
+    return info
 
 
 def load_results(path: Path) -> Dict:
@@ -291,7 +307,7 @@ def answer_key_problems(benchmark: List[Dict], chunks) -> List[str]:
 
 def run_variant(variant_name: str, pipeline_fn: Callable, vector_store, benchmark: List[Dict],
                 data: Dict, path: Path, fresh: bool = False) -> List[Dict]:
-    run_info = current_run_info()
+    run_info = current_run_info(variant_name)
     done = saved_progress(data, variant_name, run_info, fresh)
     remaining = [item for item in benchmark if item["id"] not in done]
 
@@ -322,6 +338,76 @@ def run_variant(variant_name: str, pipeline_fn: Callable, vector_store, benchmar
         time.sleep(PAUSE_BETWEEN_QUESTIONS)
 
     return ordered_rows()
+
+
+# ---------------------------------------------------------------------
+# Retrieval-only mode (no LLM calls)
+# ---------------------------------------------------------------------
+
+def retrieval_row(item: Dict, retrieved_ids: List[str], latency: float) -> Dict:
+    expected = item["expected_chunk_id"]
+    return {
+        "id": item["id"],
+        "question": item["question"],
+        "expected_chunk_id": expected,
+        "retrieved_chunk_ids": retrieved_ids,
+        "mrr": reciprocal_rank_ids(retrieved_ids, expected),
+        **{f"recall@{k}": recall_at_k_ids(retrieved_ids, expected, k) for k in (1, 3, 5)},
+        "latency_seconds": latency,
+    }
+
+
+def evaluate_retrieval(benchmark: List[Dict], pipelines: Dict[str, Callable], vector_store) -> Dict:
+    """Run only the retrieval step of each variant and score it. No LLM calls."""
+    detailed = {}
+    for name, pipeline_fn in pipelines.items():
+        print(f"  {name}...")
+        rows = []
+        for item in benchmark:
+            start = time.time()
+            retrieved = pipeline_fn(vector_store, item["question"])
+            rows.append(retrieval_row(item, [get_chunk_id(c) for c in retrieved],
+                                      round(time.time() - start, 3)))
+        detailed[name] = rows
+    return {
+        "run_info": {"bm25_tokenizer": BM25_TOKENIZER_VERSION,
+                     "top_k_retrieval": TOP_K_RETRIEVAL, "top_k_rerank": TOP_K_RERANK},
+        "summary": [summarize_retrieval(name, rows) for name, rows in detailed.items()],
+        "detailed_results": detailed,
+    }
+
+
+def summarize_retrieval(variant_name: str, rows: List[Dict]) -> Dict:
+    n = len(rows)
+
+    def avg(key):
+        return round(sum(r[key] for r in rows) / n, 3) if n else None
+
+    def pct(key):
+        return round(100 * sum(r[key] for r in rows) / n, 1) if n else None
+
+    return {
+        "variant": variant_name,
+        "n_questions": n,
+        "context_precision_mrr": avg("mrr"),
+        "recall@1_pct": pct("recall@1"),
+        "recall@3_pct": pct("recall@3"),
+        "recall@5_pct": pct("recall@5"),
+        "avg_retrieval_latency_seconds": avg("latency_seconds"),
+    }
+
+
+def print_retrieval_table(summaries: List[Dict]) -> None:
+    print("\n" + "=" * 78)
+    print("RETRIEVAL-ONLY COMPARISON (no LLM calls)")
+    print("=" * 78)
+    print(f"{'Variant':<18}{'N':<6}{'MRR':<9}{'Recall@1':<11}{'Recall@3':<11}{'Recall@5':<11}{'Latency(s)':<11}")
+    print("-" * 78)
+    for s in summaries:
+        print(f"{s['variant']:<18}{s['n_questions']:<6}{s['context_precision_mrr']:<9}"
+              f"{str(s['recall@1_pct'])+'%':<11}{str(s['recall@3_pct'])+'%':<11}"
+              f"{str(s['recall@5_pct'])+'%':<11}{s['avg_retrieval_latency_seconds']:<11}")
+    print("=" * 78)
 
 
 # ---------------------------------------------------------------------
@@ -380,14 +466,14 @@ def print_comparison_table(summaries: List[Dict]):
 
 
 def print_status(data: Dict, total_questions: int) -> None:
-    """One line per variant: how far along it is with the current models."""
-    run_info = current_run_info()
+    """One line per variant: how far along it is with the current models and code."""
     print("\nProgress with current models "
-          f"({run_info['llm_model']} / {run_info['verifier_model']}):")
+          f"({LLM_MODEL} / {VERIFIER_LLM_MODEL}):")
     for name in PIPELINES:
         rows = data["detailed_results"].get(name, [])
-        if data["run_info"].get(name) != run_info:
-            note = "not started" if not rows else "not started (saved results are from older models)"
+        if data["run_info"].get(name) != current_run_info(name):
+            note = ("not started" if not rows
+                    else "not started (saved results are from older models or retrieval code)")
             print(f"  {name:<18}{note}")
             continue
         ok = sum(1 for r in rows if "error" not in r)
@@ -401,7 +487,8 @@ def print_status(data: Dict, total_questions: int) -> None:
 # ---------------------------------------------------------------------
 
 def main(limit: int = None, variant: str = None, fresh: bool = False, path: Path = RESULTS_PATH,
-         rescore_only: bool = False) -> int:
+         rescore_only: bool = False, retrieval_only: bool = False,
+         retrieval_path: Path = RETRIEVAL_RESULTS_PATH) -> int:
     if variant and variant not in PIPELINES:
         print(f"Unknown variant '{variant}'. Choose from: {list(PIPELINES.keys())}")
         return 1
@@ -443,6 +530,14 @@ def main(limit: int = None, variant: str = None, fresh: bool = False, path: Path
 
     pipelines_to_run = {variant: PIPELINES[variant]} if variant else PIPELINES
 
+    if retrieval_only:
+        print("Retrieval-only run (no LLM calls):")
+        results = evaluate_retrieval(benchmark, pipelines_to_run, vector_store)
+        write_results(retrieval_path, results)
+        print_retrieval_table(results["summary"])
+        print(f"\nResults saved to {retrieval_path}")
+        return 0
+
     try:
         for variant_name, pipeline_fn in pipelines_to_run.items():
             run_variant(variant_name, pipeline_fn, vector_store, benchmark, data, path, fresh=fresh)
@@ -471,5 +566,8 @@ if __name__ == "__main__":
                         help="Ignore saved progress for the variant(s) being run and start over")
     parser.add_argument("--rescore", action="store_true",
                         help="Re-score saved results against the current answer key; no API key or LLM calls")
+    parser.add_argument("--retrieval-only", action="store_true",
+                        help="Score retrieval only (MRR, Recall@K); no API key or LLM calls")
     args = parser.parse_args()
-    sys.exit(main(limit=args.limit, variant=args.variant, fresh=args.fresh, rescore_only=args.rescore))
+    sys.exit(main(limit=args.limit, variant=args.variant, fresh=args.fresh, rescore_only=args.rescore,
+                  retrieval_only=args.retrieval_only))
