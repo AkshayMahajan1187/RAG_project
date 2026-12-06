@@ -84,7 +84,18 @@ Rather than assuming the architecture choices (hybrid search, reranking) actuall
 - **Retrieval Recall@1/3/5** — whether the correct chunk was found within the top-K results
 - **Latency** — end-to-end time per query
 
-**Results** (current models: `openai/gpt-oss-20b` generator and accuracy judge, `openai/gpt-oss-120b` faithfulness checker), like-for-like on the 39 questions all 4 variants have completed so far:
+**Retrieval after the BM25 tokenizer fix** (all 52 questions, `--retrieval-only`, no LLM calls; "before" is the old tokenizer on the same store):
+
+| Variant | Precision (MRR) | Recall@1 | Recall@3 | Recall@5 |
+|---|---|---|---|---|
+| Vector-only (unchanged) | 0.818 | 71.2% | 90.4% | 96.2% |
+| BM25-only | 0.723 → **0.839** | 61.5% → **76.9%** | 82.7% → **86.5%** | 86.5% → **96.2%** |
+| Hybrid | 0.815 → **0.872** | 71.2% → **78.8%** | 86.5% → **92.3%** | 94.2% → **98.1%** |
+| **Hybrid + Reranker** | 0.878 → **0.918** | 80.8% → **84.6%** | 94.2% → **98.1%** | 98.1% → **100%** |
+
+The "before" numbers match the full run below exactly, so the retrieval-only mode reproduces it. Hybrid search is now clearly better than vector-only, which it wasn't before. With 52 questions each gap is a handful of questions, so read the direction, not the exact size. Accuracy and faithfulness for the BM25 variants still have to be re-measured with the new tokenizer (a full run with LLM calls).
+
+**Full results with the previous BM25 tokenizer** (current models: `openai/gpt-oss-20b` generator and accuracy judge, `openai/gpt-oss-120b` faithfulness checker), like-for-like on the 39 questions all 4 variants had completed:
 
 | Variant | Accuracy | Faithfulness | Precision (MRR) | Recall@1 | Recall@3 | Recall@5 | Latency |
 |---|---|---|---|---|---|---|---|
@@ -95,18 +106,19 @@ Rather than assuming the architecture choices (hybrid search, reranking) actuall
 
 On all 52 questions (BM25-only is still at 39/52 because of the Groq daily token limit), Hybrid + Reranker scores MRR 0.878, Recall@1 80.8%, Recall@3 94.2%, Recall@5 98.1% and faithfulness 80.8%, against MRR 0.818 / 0.815 for Vector-only / Hybrid. Regenerate the like-for-like table from the saved results with `python tests/compare_matched.py` (no API key needed).
 
-**Takeaway:** Hybrid+Reranker gives the best retrieval on every metric: the correct source is ranked first 77% of the time (vs 56–69%) and is in the top 3 92% of the time (vs 80–87%). It is also the most faithful and the fastest, because it passes 5 chunks to the LLM instead of 10. Hybrid without the reranker is no better than vector-only here; BM25 is the weakest retriever and drags the fusion down (its whitespace tokenizer keeps punctuation, so "TCP?" doesn't match "TCP"). Answer accuracy is 94–100% for every variant, so it doesn't separate them: the questions are generated from single chunks and are textbook-like, so the model can often answer even with weaker retrieval. Faithfulness (67–81%) is lower than in earlier runs with the retired Llama models; the 120B checker is a stricter judge. "Faithful to the retrieved context" and "retrieved the right context" are measured separately for exactly this reason. Hybrid+Reranker is the pipeline used in production.
+**Takeaway:** Hybrid+Reranker gives the best retrieval on every metric: the correct source is ranked first 77% of the time (vs 56–69%) and is in the top 3 92% of the time (vs 80–87%). It is also the most faithful and the fastest, because it passes 5 chunks to the LLM instead of 10. With the previous tokenizer, Hybrid without the reranker was no better than vector-only, because BM25 was the weakest retriever and dragged the fusion down (its whitespace tokenizer kept punctuation, so "TCP?" didn't match "TCP"); the fix above addresses exactly that. Answer accuracy is 94–100% for every variant, so it doesn't separate them: the questions are generated from single chunks and are textbook-like, so the model can often answer even with weaker retrieval. Faithfulness (67–81%) is lower than in earlier runs with the retired Llama models; the 120B checker is a stricter judge. "Faithful to the retrieved context" and "retrieved the right context" are measured separately for exactly this reason. Hybrid+Reranker is the pipeline used in production.
 
 **Re-running the benchmark.** The runner is resumable, because a full run (52 questions × 4 variants × 3 LLM calls) doesn't fit in one day of Groq's free tier:
 ```bash
 # once: load the benchmark PDFs for the local "default" user
 python ingest_documents.py data/uploaded_docs/test.pdf data/uploaded_docs/test2.pdf data/uploaded_docs/NLP_Notes.pdf data/uploaded_docs/cn_notes.pdf data/uploaded_docs/nlp_assignment3.pdf
 
+python tests/run_pipeline_eval.py --retrieval-only   # retrieval metrics in ~1 minute, no API key or LLM calls
 python tests/run_pipeline_eval.py --limit 3     # optional smoke test (~9 LLM calls)
 python tests/run_pipeline_eval.py               # run again each day until all variants are complete
 python tests/compare_matched.py                 # like-for-like table
 ```
-Results are saved after every question. When the daily token limit is hit the run stops, and the same command continues from where it stopped once the limit resets. Short per-minute limits are waited out automatically. Questions where an LLM call failed are recorded as failures and retried, instead of being scored as wrong answers. Saved progress is reused only if it was produced with the same models; use `--variant <name>` to run one variant and `--fresh` to start a variant over.
+Results are saved after every question. When the daily token limit is hit the run stops, and the same command continues from where it stopped once the limit resets. Short per-minute limits are waited out automatically. Questions where an LLM call failed are recorded as failures and retried, instead of being scored as wrong answers. Saved progress is reused only if it was produced with the same models (and, for the three variants that use BM25, the same BM25 tokenizer version); use `--variant <name>` to run one variant and `--fresh` to start a variant over.
 
 Before running, the runner checks that every expected chunk exists in the vector store and still holds the same text (by fingerprint), and refuses to run if not: a missing PDF or a change to chunking or PDF extraction would otherwise make retrieval scores silently wrong. Saved results are always scored against the current answer key; `python tests/run_pipeline_eval.py --rescore` re-applies it without any LLM calls.
 
@@ -116,6 +128,7 @@ Before running, the runner checks that every expected chunk exists in the vector
 
 - **Groq free-tier daily token limit (100k tokens/day on the 70b judge model):** running the full evaluation (56 questions × 4 pipeline variants × 2 LLM-judge calls each) exceeded the daily quota partway through the first full run, breaking faithfulness results for the last-tested variant. Diagnosed from the actual API error rather than guessing, then fixed two ways: moved the simpler accuracy-grading task to a smaller model to reduce load on the daily-limited model, and added the ability to re-run a single pipeline variant in isolation — so the affected variant was re-measured the next day without repeating the full comparison. Later, the runner was made fully resumable (saved after every question, stops cleanly on the daily limit), and it now detects LLM errors that the pipeline returns as text, which had previously been scored as wrong or ungrounded answers.
 - **Benchmark answer-key drift:** re-running the benchmark with the current models, retrieval recall dropped by about 25 points. Rather than trusting the number, I traced it to the answer key: one benchmark PDF was a byte-identical copy of another and was (correctly) skipped by the ingestion dedupe, so 11 questions pointed at chunks that no longer existed; and a PyMuPDF upgrade had shifted the chunk numbering of another PDF by one, so 10 more questions pointed at a neighbouring chunk with different text. I re-mapped the answer key (verified against the chunk text), removed 3 resulting duplicate questions and 1 generated from an unreadable handwritten scan, re-scored the saved results without any new LLM calls, and added a fingerprint check so the runner refuses to run if the answer key and the vector store drift apart again.
+- **BM25 tokenizer:** the benchmark showed BM25 as the weakest retriever. The cause was the tokenizer, `text.lower().split()`, which keeps punctuation attached, so the query token "tcp?" never matched "tcp," in a chunk. It now splits on non-word characters and drops common stop words, and BM25 results that share no word with the question are no longer passed to fusion. I measured each step separately with the new retrieval-only mode (no LLM calls): the regex alone took BM25 MRR from 0.723 to 0.783, stop words to 0.839, and Hybrid + Reranker went from 0.878 to 0.918. The no-matching-word filter changed nothing on this benchmark (with stop words removed, every question shares content words with at least 10 chunks); it is kept because it does matter for small uploads, and it checks word overlap rather than `score > 0`, since BM25's IDF can be zero or negative in a tiny corpus.
 - **Corrupted / image-only PDFs:** discovered that PDF corruption can be introduced by opening binary files directly in a text-oriented editor; also found that some "text-looking" PDFs are actually rendered as flattened images with no extractable text layer at all (confirmed via character-count checks, not assumption).
 - **PPT-derived PDF noise:** slide-converted PDFs introduced stray control characters and thin/low-content pages (title slides, link-only slides); handled with a general control-character stripping function at ingestion and a minimum-word-count filter when generating benchmark questions, rather than patching each symptom individually.
 

@@ -271,3 +271,47 @@ def test_shipped_answer_key_is_well_formed():
         assert len(item["expected_chunk_fingerprint"]) == 12
     # unit4.pdf is a byte-identical copy of test.pdf and gets deduplicated at ingest
     assert not any(item["expected_filename"] == "unit4.pdf" for item in dataset)
+
+
+def test_bm25_results_from_an_older_tokenizer_are_not_reused(tmp_path, monkeypatch):
+    rows = [{"id": "q1", "question": "question 1?", "mrr": 1.0}]
+    old_info = {"llm_model": rpe.LLM_MODEL, "verifier_model": rpe.VERIFIER_LLM_MODEL}  # no tokenizer version
+    data = {"detailed_results": {"Hybrid": rows, "Vector-only": rows},
+            "run_info": {"Hybrid": old_info, "Vector-only": old_info}, "summary": []}
+
+    assert rpe.saved_progress(data, "Hybrid", rpe.current_run_info("Hybrid"), fresh=False) == {}
+    # Vector-only doesn't use BM25, so its saved rows are still valid
+    assert set(rpe.saved_progress(data, "Vector-only", rpe.current_run_info("Vector-only"), fresh=False)) == {"q1"}
+
+
+def test_main_retrieval_only_makes_no_llm_calls(tmp_path, monkeypatch, capsys):
+    dataset = tmp_path / "dataset.json"
+    dataset.write_text(json.dumps(BENCHMARK), encoding="utf-8")
+    results, retrieval = tmp_path / "results.json", tmp_path / "retrieval.json"
+    monkeypatch.setattr(rpe, "DATASET_PATH", dataset)
+    monkeypatch.setattr(rpe, "get_vector_store", lambda: None)
+    monkeypatch.setattr(rpe, "get_all_chunks", lambda vs, user: stored_chunks())
+    monkeypatch.setattr(rpe, "build_bm25_index", lambda chunks, user: None)
+
+    def reversed_pipeline(vector_store, query):  # right chunk at rank 2 for q1, missing otherwise
+        from langchain_core.documents import Document
+        ids = ["doc.pdf_page1_chunk9", "doc.pdf_page1_chunk1"]
+        return [Document(page_content="x", metadata={"chunk_id": i}) for i in ids]
+
+    monkeypatch.setattr(rpe, "PIPELINES", {"Hybrid": pipeline, "BM25-only": reversed_pipeline})
+
+    def no_llm(*args, **kwargs):
+        raise AssertionError("retrieval-only mode must not call an LLM")
+
+    for name in ("generate_answer", "check_hallucination", "judge_answer_accuracy"):
+        monkeypatch.setattr(rpe, name, no_llm)
+
+    assert rpe.main(path=results, retrieval_only=True, retrieval_path=retrieval) == 0
+    assert not results.exists()  # the full-run results file is left alone
+    out = saved(retrieval)
+    summary = {s["variant"]: s for s in out["summary"]}
+    assert summary["Hybrid"]["context_precision_mrr"] == 1.0
+    assert summary["BM25-only"]["context_precision_mrr"] == 0.1  # 0.5 for q1, 0 for the other 4
+    assert summary["BM25-only"]["recall@3_pct"] == 20.0
+    assert out["run_info"]["bm25_tokenizer"] == rpe.BM25_TOKENIZER_VERSION
+    assert "RETRIEVAL-ONLY COMPARISON" in capsys.readouterr().out

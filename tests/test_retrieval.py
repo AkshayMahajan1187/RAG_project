@@ -17,9 +17,57 @@ def test_bm25_is_isolated_per_user(make_chunk):
     alice_hits = hs.bm25_search("registers", "alice", k=5)
     bob_hits = hs.bm25_search("registers", "bob", k=5)
 
-    assert all(d.metadata["user_id"] == "alice" for d in alice_hits)
-    assert all(d.metadata["user_id"] == "bob" for d in bob_hits)
+    assert [d.metadata["user_id"] for d in alice_hits] == ["alice"]
+    assert bob_hits == []  # bob's only chunk shares no word with the query
     assert hs.bm25_search("anything", "nobody") == []
+
+
+def test_tokenize_drops_punctuation_case_and_stopwords():
+    assert hs.tokenize("What is TCP? (See RFC-793, the spec.)") == ["tcp", "see", "rfc", "793", "spec"]
+    assert hs.tokenize("What is the?") == []
+
+
+def test_bm25_matches_words_with_punctuation_attached(make_chunk):
+    # The old tokenizer split on whitespace only, so the query token "tcp?"
+    # could never match "tcp," in the chunk.
+    chunks = [
+        make_chunk("TCP, unlike UDP, is connection-oriented.", idx=0),
+        make_chunk("Lexical analysis produces tokens.", idx=1),
+        make_chunk("A parser builds a syntax tree.", idx=2),
+    ]
+    hs.build_bm25_index(chunks, "punct")
+    hits = hs.bm25_search("What is TCP?", "punct", k=5)
+    assert [d.page_content for d in hits] == [chunks[0].page_content]
+
+
+def test_bm25_returns_only_chunks_sharing_a_word(make_chunk):
+    chunks = [make_chunk(t, idx=i) for i, t in enumerate(
+        ["routing tables store paths", "the parser reads tokens", "routing uses metrics"])]
+    hs.build_bm25_index(chunks, "overlap")
+    hits = hs.bm25_search("how does routing work", "overlap", k=10)
+    assert {d.page_content for d in hits} == {"routing tables store paths", "routing uses metrics"}
+    assert hs.bm25_search("what is this?", "overlap", k=10) == []  # only stop words
+
+
+def test_bm25_keeps_a_real_match_in_a_one_chunk_corpus(make_chunk):
+    # With one document, BM25's IDF for a matching word is negative, so a
+    # `score > 0` filter would wrongly drop the only (correct) result.
+    hs.build_bm25_index([make_chunk("register allocation", idx=0)], "solo")
+    assert len(hs.bm25_search("register", "solo", k=5)) == 1
+
+
+def test_scoped_search_uses_the_same_tokenizer(make_chunk):
+    chunks = [make_chunk("TCP, a transport protocol.", idx=0), make_chunk("unrelated text", idx=1)]
+
+    class FakeStore:
+        def similarity_search(self, query, k, filter):
+            return []
+
+        def get(self, where=None):
+            return {"documents": [c.page_content for c in chunks], "metadatas": [c.metadata for c in chunks]}
+
+    hits = hs.hybrid_search_scoped(FakeStore(), "TCP?", "doc.pdf", "u1", k=5)
+    assert [d.page_content for d in hits] == ["TCP, a transport protocol."]
 
 
 def test_ensure_bm25_index_builds_once(make_chunk):

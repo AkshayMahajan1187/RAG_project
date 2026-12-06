@@ -1,20 +1,70 @@
 # core/retrieval/hybrid_search.py
+import re
+
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
 from rank_bm25 import BM25Okapi
-from typing import List, Optional, Dict
+from typing import List, Optional, Dict, Set
 from config import TOP_K_RETRIEVAL
+
+# ---------------------------------------------------------------------
+# Tokenizer (shared by indexing and querying; they must match exactly)
+# ---------------------------------------------------------------------
+# Was `text.lower().split()`, which keeps punctuation attached to words, so the
+# query token "tcp?" never matched "tcp," or "(tcp)" in a chunk. Now: lowercase,
+# split on anything that isn't a letter/digit/underscore, and drop common
+# English function words. Without the stop-word list, almost every chunk shares
+# a word like "the" or "is" with the question, so "no matching words" (below)
+# would never filter anything.
+# Bump BM25_TOKENIZER_VERSION whenever this changes: saved benchmark results
+# from the old tokenizer are then not mixed with new ones.
+BM25_TOKENIZER_VERSION = 2
+
+_TOKEN_PATTERN = re.compile(r"\w+")
+STOPWORDS = frozenset("""
+a an the and or but if then than so as of in on at to for from by with into onto about
+over under between through during before after above below up down out off again
+is are was were be been being am do does did doing has have had having
+it its this that these those there here what which who whom whose when where why how
+i me my we our us you your he him his she her they them their
+can could should would will shall may might must
+not no nor only own same such too very just also any all each both few more most other some
+""".split())
+
+
+def tokenize(text: str) -> List[str]:
+    return [t for t in _TOKEN_PATTERN.findall(text.lower()) if t not in STOPWORDS]
+
+
+def _top_k_matching(index: BM25Okapi, token_sets: List[Set[str]], chunks: List[Document],
+                    query: str, k: int) -> List[Document]:
+    """Top-k chunks by BM25 score, keeping only chunks that share at least one
+    query token. Chunks with no matching word used to be returned too (with a
+    score of 0), and RRF then gave them rank credit just for being in the list.
+    Filtering on word overlap instead of `score > 0` matters for tiny corpora,
+    where BM25's IDF can be zero or negative even for a real match."""
+    query_tokens = tokenize(query)
+    if not query_tokens:
+        return []
+    query_set = set(query_tokens)
+    scores = index.get_scores(query_tokens)
+    matching = [i for i, tokens in enumerate(token_sets) if tokens & query_set]
+    matching.sort(key=lambda i: scores[i], reverse=True)
+    return [chunks[i] for i in matching[:k]]
+
 
 # was: single global _bm25_index/_bm25_chunks. now: one BM25 index per user_id,
 # so different users' documents never get mixed in keyword search.
 _bm25_indexes: Dict[str, BM25Okapi] = {}
 _bm25_chunks: Dict[str, List[Document]] = {}
+_bm25_token_sets: Dict[str, List[Set[str]]] = {}
 
 
 def build_bm25_index(chunks: List[Document], user_id: str) -> None:
-    tokenized_corpus = [doc.page_content.lower().split() for doc in chunks]
+    tokenized_corpus = [tokenize(doc.page_content) for doc in chunks]
     _bm25_indexes[user_id] = BM25Okapi(tokenized_corpus) if chunks else None
     _bm25_chunks[user_id] = chunks
+    _bm25_token_sets[user_id] = [set(tokens) for tokens in tokenized_corpus]
     print(f"BM25 index built for user {user_id} with {len(chunks)} chunks")
 
 
@@ -40,10 +90,7 @@ def bm25_search(query: str, user_id: str, k: int = TOP_K_RETRIEVAL) -> List[Docu
     chunks = _bm25_chunks.get(user_id)
     if index is None or not chunks:
         return []  # this user has no docs yet — not an error, just empty
-    tokenized_query = query.lower().split()
-    scores = index.get_scores(tokenized_query)
-    top_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:k]
-    return [chunks[i] for i in top_indices]
+    return _top_k_matching(index, _bm25_token_sets[user_id], chunks, query, k)
 
 
 def reciprocal_rank_fusion(
@@ -114,12 +161,9 @@ def hybrid_search_scoped(vector_store: Chroma, query: str, source: str, user_id:
     if not doc_chunks:
         return semantic_results  # nothing to build a BM25 index from, fall back to semantic-only
 
-    tokenized_corpus = [c.page_content.lower().split() for c in doc_chunks]
+    tokenized_corpus = [tokenize(c.page_content) for c in doc_chunks]
     temp_bm25 = BM25Okapi(tokenized_corpus)
-    tokenized_query = query.lower().split()
-    scores = temp_bm25.get_scores(tokenized_query)
-    top_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:k]
-    bm25_results = [doc_chunks[i] for i in top_indices]
+    bm25_results = _top_k_matching(temp_bm25, [set(t) for t in tokenized_corpus], doc_chunks, query, k)
 
     fused = reciprocal_rank_fusion(semantic_results, bm25_results)
     return fused[:k]
