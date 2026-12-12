@@ -7,6 +7,20 @@ from config import GROQ_API_KEY, LLM_MODEL, LLM_TEMPERATURE
 
 _llm = None
 
+# Bump when the answer prompt changes, so the eval runner doesn't mix
+# answers generated with the old and new prompt.
+GENERATOR_PROMPT_VERSION = 2
+
+# A review of answers flagged as unfaithful found the model adding true but
+# unsourced material: invented examples ("e.g., reusing registers"), extra
+# textbook detail, and closing summary sentences. This rule targets those.
+GROUNDING_RULE = (
+    "Every statement in your answer must come from the context. Do not add "
+    "examples, details or explanations from your own knowledge, even if they "
+    "are true, and do not end with a general summary sentence that the context "
+    "does not state."
+)
+
 
 def get_llm() -> ChatGroq:
     global _llm
@@ -95,6 +109,7 @@ def generate_answer(
     system_message = SystemMessage(content=(
         "You are a helpful assistant that answers questions using ONLY the provided context. "
         "If the answer is not in the context, say so clearly.\n\n"
+        + GROUNDING_RULE + "\n\n"
         "When multiple context chunks are provided, prefer the chunk that explicitly "
         "defines, lists, or explains the answer over introductory or summary chunks "
         "that only mention the topic in passing.\n\n"

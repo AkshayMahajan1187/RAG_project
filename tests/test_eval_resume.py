@@ -275,7 +275,7 @@ def test_shipped_answer_key_is_well_formed():
 
 def test_bm25_results_from_an_older_tokenizer_are_not_reused(tmp_path, monkeypatch):
     rows = [{"id": "q1", "question": "question 1?", "mrr": 1.0}]
-    old_info = {"llm_model": rpe.LLM_MODEL, "verifier_model": rpe.VERIFIER_LLM_MODEL}  # no tokenizer version
+    old_info = rpe.current_run_info("Vector-only")  # same models and prompts, but no tokenizer version
     data = {"detailed_results": {"Hybrid": rows, "Vector-only": rows},
             "run_info": {"Hybrid": old_info, "Vector-only": old_info}, "summary": []}
 
@@ -315,3 +315,10 @@ def test_main_retrieval_only_makes_no_llm_calls(tmp_path, monkeypatch, capsys):
     assert summary["BM25-only"]["recall@3_pct"] == 20.0
     assert out["run_info"]["bm25_tokenizer"] == rpe.BM25_TOKENIZER_VERSION
     assert "RETRIEVAL-ONLY COMPARISON" in capsys.readouterr().out
+
+
+def test_results_from_an_older_answer_prompt_are_not_reused():
+    rows = [{"id": "q1", "question": "question 1?", "mrr": 1.0}]
+    old_info = {**rpe.current_run_info("Vector-only"), "generator_prompt": rpe.GENERATOR_PROMPT_VERSION - 1}
+    data = {"detailed_results": {"Vector-only": rows}, "run_info": {"Vector-only": old_info}, "summary": []}
+    assert rpe.saved_progress(data, "Vector-only", rpe.current_run_info("Vector-only"), fresh=False) == {}

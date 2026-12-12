@@ -20,9 +20,55 @@ def get_verifier_llm() -> ChatGroq:
     return _verifier_llm
 
 
+# Bump when split_into_claims changes, so the eval runner doesn't mix
+# faithfulness scores from the old and new splitter.
+CLAIM_SPLITTER_VERSION = 2
+
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+_HEADING = re.compile(r"^#{1,6}\s")
+_LIST_MARKER = re.compile(r"^(?:>\s*|[-*+•]\s+|\d+[.)]\s+)")
+_TABLE_SEPARATOR = re.compile(r"^\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?$")
+_HAS_WORD = re.compile(r"[^\W\d_]{2,}")  # at least one word of 2+ letters
+# A sentence ending in one of these is not really finished ("A vs. B").
+_ABBREVIATIONS = ("e.g.", "i.e.", "vs.", "etc.", "cf.", "approx.", "fig.", "no.", "dr.", "mr.", "mrs.")
+
+
+def _sentences(line: str) -> List[str]:
+    merged: List[str] = []
+    for part in _SENTENCE_END.split(line):
+        if merged and merged[-1].lower().endswith(_ABBREVIATIONS):
+            merged[-1] += " " + part
+        else:
+            merged.append(part)
+    return merged
+
+
 def split_into_claims(answer: str) -> List[str]:
-    sentences = re.split(r'(?<=[.!?])\s+', answer.strip())
-    return [s.strip() for s in sentences if s.strip()]
+    """
+    Split an answer into checkable claims, one sentence each.
+
+    Answers are usually markdown, so this works line by line: list markers,
+    headings and table pipes are removed first. Splitting the raw text on
+    '. ' turned "1. **Fetch** ..." into a separate "claim" that was just "1."
+    (or "...three steps:\\n\\n1."), which the verifier can't find in the
+    source and marks NOT SUPPORTED, flagging correct answers as hallucinated.
+    """
+    lines = [line.strip() for line in answer.strip().splitlines()]
+    claims = []
+    for i, line in enumerate(lines):
+        if not line or _TABLE_SEPARATOR.match(line) or _HEADING.match(line):
+            continue  # headings are titles, not checkable claims
+        if line.startswith("|"):
+            following = next((l for l in lines[i + 1:] if l), "")
+            if _TABLE_SEPARATOR.match(following):
+                continue  # header row ("| Component | Meaning |"), not a claim
+            line = " – ".join(cell.strip() for cell in line.strip("|").split("|") if cell.strip())
+        line = _LIST_MARKER.sub("", line).replace("**", "")
+        for sentence in _sentences(line):
+            sentence = sentence.strip()
+            if _HAS_WORD.search(sentence):
+                claims.append(sentence)
+    return claims
 
 
 def parse_claim_verdicts(raw_output: str) -> dict:

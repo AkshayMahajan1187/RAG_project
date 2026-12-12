@@ -31,8 +31,9 @@ Resumable — built for the Groq free tier:
   retries ones that failed, so a run cut off by the daily token limit
   continues where it stopped the next day.
 - Saved progress is only reused if it was produced with the same models
-  (LLM_MODEL / VERIFIER_LLM_MODEL) and, for variants that use BM25, the same
-  BM25 tokenizer version; otherwise that variant starts fresh.
+  (LLM_MODEL / VERIFIER_LLM_MODEL), the same answer prompt and claim splitter
+  versions and, for variants that use BM25, the same BM25 tokenizer version;
+  otherwise that variant starts fresh.
 - A short rate-limit wait ("try again in 20s") is slept through; a long one
   (the daily limit) stops the run with progress saved.
 - The answer generator, the hallucination checker and the accuracy judge all
@@ -66,8 +67,8 @@ from core.retrieval.hybrid_search import (
     build_bm25_index, get_all_chunks, BM25_TOKENIZER_VERSION
 )
 from core.retrieval.reranker import rerank
-from core.agents.generator import generate_answer
-from core.agents.hallucination_checker import check_hallucination
+from core.agents.generator import generate_answer, GENERATOR_PROMPT_VERSION
+from core.agents.hallucination_checker import check_hallucination, CLAIM_SPLITTER_VERSION
 
 from eval_metrics import (
     reciprocal_rank, recall_at_k, reciprocal_rank_ids, recall_at_k_ids,
@@ -194,6 +195,9 @@ def evaluate_question(item: Dict, pipeline_fn: Callable, vector_store) -> Dict:
         "faithfulness_grounded": halluc.get("grounded"),
         "faithfulness_coverage": halluc.get("coverage"),
         "faithfulness_reason": halluc.get("reason"),
+        # every claim with its verdict, so unfaithful answers can be reviewed
+        # without re-running the judge
+        "faithfulness_claims": halluc.get("claims"),
         "accuracy_verdict": verdict,
         "accuracy_score": accuracy_score(verdict),
         "latency_seconds": latency,
@@ -225,7 +229,8 @@ def evaluate_with_retry(item: Dict, pipeline_fn: Callable, vector_store) -> Dict
 
 def current_run_info(variant: Optional[str] = None) -> Dict:
     """What a saved row depends on. Rows are only reused if this matches."""
-    info = {"llm_model": LLM_MODEL, "verifier_model": VERIFIER_LLM_MODEL}
+    info = {"llm_model": LLM_MODEL, "verifier_model": VERIFIER_LLM_MODEL,
+            "generator_prompt": GENERATOR_PROMPT_VERSION, "claim_splitter": CLAIM_SPLITTER_VERSION}
     if variant in BM25_VARIANTS:
         info["bm25_tokenizer"] = BM25_TOKENIZER_VERSION
     return info
@@ -473,7 +478,7 @@ def print_status(data: Dict, total_questions: int) -> None:
         rows = data["detailed_results"].get(name, [])
         if data["run_info"].get(name) != current_run_info(name):
             note = ("not started" if not rows
-                    else "not started (saved results are from older models or retrieval code)")
+                    else "not started (saved results are from older models, prompts or retrieval code)")
             print(f"  {name:<18}{note}")
             continue
         ok = sum(1 for r in rows if "error" not in r)
