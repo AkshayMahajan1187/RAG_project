@@ -21,11 +21,57 @@ def test_citations_fall_back_to_all_chunks(make_chunk):
     assert [c["ref"] for c in generator.build_citations(chunks, [])] == [1, 2, 3]
 
 
+def test_answer_prompt_forbids_unsourced_examples_and_summaries(monkeypatch, make_chunk):
+    llm = FakeLLM("An answer.\nSources: [1]")
+    monkeypatch.setattr(generator, "get_llm", lambda: llm)
+    generator.generate_answer("What is X?", [make_chunk()])
+    system_prompt = llm.calls[0][0].content
+    assert generator.GROUNDING_RULE in system_prompt
+    assert "examples" in generator.GROUNDING_RULE and "summary sentence" in generator.GROUNDING_RULE
+
+
 # --- hallucination checker --------------------------------------------------
 
 def test_split_and_parse_claims():
     assert hc.split_into_claims("One. Two! Three?") == ["One.", "Two!", "Three?"]
     assert hc.parse_claim_verdicts("Claim 1: SUPPORTED\nclaim 2: not supported") == {1: True, 2: False}
+
+
+def test_numbered_list_markers_are_not_claims():
+    # From a real eval answer: the old splitter produced the "claims" "...steps:\n\n1.",
+    # "2." and "3.", which the verifier marked NOT SUPPORTED.
+    answer = ("The cycle consists of three main steps:\n\n"
+              "1. **Fetch** – The CPU retrieves the next instruction from memory.\n"
+              "2. **Decode** – The instruction is interpreted.\n"
+              "3. **Execute** – The CPU performs the operation.")
+    assert hc.split_into_claims(answer) == [
+        "The cycle consists of three main steps:",
+        "Fetch – The CPU retrieves the next instruction from memory.",
+        "Decode – The instruction is interpreted.",
+        "Execute – The CPU performs the operation.",
+    ]
+
+
+def test_bullets_headings_and_abbreviations():
+    answer = ("## Tests\n"
+              "- Distribution (e.g. “John talked to the children” vs. “John talked about drugs”).\n"
+              "* Substitution. It can be replaced by a pro-form.")
+    assert hc.split_into_claims(answer) == [
+        "Distribution (e.g. “John talked to the children” vs. “John talked about drugs”).",
+        "Substitution.",
+        "It can be replaced by a pro-form.",
+    ]
+
+
+def test_markdown_table_rows_become_claims_without_header_or_separator():
+    answer = ("| Component | Meaning |\n"
+              "|-----------|---------|\n"
+              "| **Terminals** | Actual symbols such as id and + |\n"
+              "| Non-terminals | Variables representing structure |")
+    assert hc.split_into_claims(answer) == [
+        "Terminals – Actual symbols such as id and +",
+        "Non-terminals – Variables representing structure",
+    ]
 
 
 def test_check_hallucination_flags_unsupported_claim(monkeypatch, make_chunk):
