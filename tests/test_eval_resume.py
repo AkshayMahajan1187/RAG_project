@@ -322,3 +322,25 @@ def test_results_from_an_older_answer_prompt_are_not_reused():
     old_info = {**rpe.current_run_info("Vector-only"), "generator_prompt": rpe.GENERATOR_PROMPT_VERSION - 1}
     data = {"detailed_results": {"Vector-only": rows}, "run_info": {"Vector-only": old_info}, "summary": []}
     assert rpe.saved_progress(data, "Vector-only", rpe.current_run_info("Vector-only"), fresh=False) == {}
+
+
+def test_accuracy_judge_is_not_the_answer_generator(monkeypatch):
+    """Regression: the generator model used to grade its own answers."""
+    import config
+    import eval_metrics
+
+    created = {}
+    monkeypatch.setattr(eval_metrics, "ChatGroq", lambda **kwargs: created.update(kwargs))
+    monkeypatch.setattr(eval_metrics, "_judge_llm", None)
+    eval_metrics.get_judge_llm()
+
+    assert created["model"] == config.VERIFIER_LLM_MODEL != config.LLM_MODEL
+    assert rpe.current_run_info()["accuracy_judge_model"] == created["model"]
+
+
+def test_results_graded_by_another_judge_are_not_reused():
+    rows = [{"id": "q1", "question": "question 1?", "mrr": 1.0}]
+    current = rpe.current_run_info("Vector-only")
+    old_info = {k: v for k, v in current.items() if k != "accuracy_judge_model"}  # saved before the judge changed
+    data = {"detailed_results": {"Vector-only": rows}, "run_info": {"Vector-only": old_info}, "summary": []}
+    assert rpe.saved_progress(data, "Vector-only", current, fresh=False) == {}
