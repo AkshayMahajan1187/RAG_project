@@ -21,20 +21,23 @@ from langchain_core.documents import Document
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_groq import ChatGroq
 
-from config import GROQ_API_KEY, VERIFIER_LLM_MODEL, LLM_MODEL
+from config import GROQ_API_KEY, VERIFIER_LLM_MODEL
+
+# Accuracy is graded by the verifier model, never by LLM_MODEL: the generator
+# must not grade its own answers. The runner stores this name with saved results.
+JUDGE_LLM_MODEL = VERIFIER_LLM_MODEL
 
 _judge_llm = None
 
 
 def get_judge_llm() -> ChatGroq:
-    """Uses the smaller/cheaper model for accuracy grading — a simpler task
-    than hallucination checking — to conserve the 70b model's daily token
-    quota for the more critical faithfulness check."""
+    """A different, larger model than the one that wrote the answers. It shares
+    its daily token quota with the faithfulness check, so a full run takes longer."""
     global _judge_llm
     if _judge_llm is None:
         _judge_llm = ChatGroq(
             api_key=GROQ_API_KEY,
-            model=LLM_MODEL,
+            model=JUDGE_LLM_MODEL,
             temperature=0
         )
     return _judge_llm
